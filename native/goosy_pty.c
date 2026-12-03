@@ -323,6 +323,12 @@ int32_t goosy_pty_spawn(goosy_const_bytes_t shell_override,
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
         sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGHUP,  SIG_DFL);
+        signal(SIGINT,  SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
 
         close(master_fd);
         if (setsid() < 0) {
@@ -1464,6 +1470,12 @@ int32_t goosy_spawn_self(goosy_const_bytes_t cwd) {
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
         sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGHUP,  SIG_DFL);
+        signal(SIGINT,  SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
 
         if (has_cwd) {
             (void)chdir(cwd_buf);
@@ -1477,16 +1489,29 @@ int32_t goosy_spawn_self(goosy_const_bytes_t cwd) {
     return 0;
 }
 
+#define GOOSY_MAX_URL_LEN 4096
+
+static bool ascii_ieq_prefix(const uint8_t *s, int64_t len, const char *lit, int64_t lit_len) {
+    if (len < lit_len) return false;
+    for (int64_t i = 0; i < lit_len; i++) {
+        uint8_t a = s[i];
+        uint8_t b = (uint8_t)lit[i];
+        if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32);
+        if (a != b) return false;
+    }
+    return true;
+}
+
 int32_t goosy_validate_url(goosy_const_bytes_t url) {
-    if (!url.data || url.len < 8 || url.len >= 2048) {
+    if (!url.data || url.len < 8 || url.len >= GOOSY_MAX_URL_LEN) {
         return 0;
     }
     /* Allow only safe, explicit URL schemes */
-    bool ok_scheme = false;
-    if (url.len >= 8 && memcmp(url.data, "https://", 8) == 0) ok_scheme = true;
-    else if (url.len >= 7 && memcmp(url.data, "http://", 7) == 0) ok_scheme = true;
-    else if (url.len >= 6 && memcmp(url.data, "ftp://", 6) == 0) ok_scheme = true;
-    else if (url.len >= 7 && memcmp(url.data, "file://", 7) == 0) ok_scheme = true;
+    bool ok_scheme = ascii_ieq_prefix(url.data, url.len, "https://", 8) ||
+                     ascii_ieq_prefix(url.data, url.len, "http://", 7)  ||
+                     ascii_ieq_prefix(url.data, url.len, "ftp://", 6)   ||
+                     ascii_ieq_prefix(url.data, url.len, "file://", 7)  ||
+                     ascii_ieq_prefix(url.data, url.len, "mailto:", 7);
     if (!ok_scheme) return 0;
 
     for (int64_t i = 0; i < url.len; i++) {
@@ -1500,7 +1525,7 @@ int32_t goosy_open_url(goosy_const_bytes_t url) {
     if (!goosy_validate_url(url)) {
         return -1;
     }
-    char url_buf[2048];
+    char url_buf[GOOSY_MAX_URL_LEN];
     memcpy(url_buf, url.data, (size_t)url.len);
     url_buf[url.len] = '\0';
 
@@ -1515,6 +1540,12 @@ int32_t goosy_open_url(goosy_const_bytes_t url) {
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
         sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGHUP,  SIG_DFL);
+        signal(SIGINT,  SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
 
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
@@ -1527,6 +1558,8 @@ int32_t goosy_open_url(goosy_const_bytes_t url) {
         /* Never invoke a shell: execvp xdg-open directly with validated URL */
         char *const argv[] = { "xdg-open", url_buf, NULL };
         execvp("xdg-open", argv);
+        char *const gio_argv[] = { "gio", "open", url_buf, NULL };
+        execvp("gio", gio_argv);
         _exit(127);
     }
     int st = 0;

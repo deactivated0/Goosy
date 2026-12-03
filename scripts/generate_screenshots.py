@@ -5,7 +5,7 @@ import time
 import subprocess
 
 GOOSY_BIN = "/home/pc/.local/bin/goosy"
-ASSETS_DIR = "os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "screenshots")"
+ASSETS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "screenshots")
 os.makedirs(ASSETS_DIR, exist_ok=True)
 
 def capture_command(cmd_str, out_png, wait_sec=1.5):
@@ -17,8 +17,8 @@ def capture_command(cmd_str, out_png, wait_sec=1.5):
     env = os.environ.copy()
     env["GOOSY_CAPTURE_PATH"] = raw_path
 
-    # Launch Goosy
-    proc = subprocess.Popen([GOOSY_BIN, "sh", "-c", cmd_str], env=env)
+    # Launch Goosy via Pixman so GOOSY_CAPTURE_PATH snapshots the composited window cleanly
+    proc = subprocess.Popen([GOOSY_BIN, "--renderer=pixman", "-e", "sh", "-c", cmd_str], env=env)
     time.sleep(wait_sec)
 
     # Terminate Goosy
@@ -42,6 +42,7 @@ def main():
 
     # 2. Colors & Text Formatting Demo
     color_demo = r"""
+printf "\033]0;⠋ Goosy — Truecolor & Unicode\007"
 echo -e "\n  \033[1;36mGoosy Terminal Emulator\033[0m — \033[3mNative Wayland Client\033[0m\n"
 echo -e "  \033[1mText Styles:\033[0m \033[1mBold\033[0m  \033[3mItalic\033[0m  \033[4mUnderline\033[0m  \033[4:3m\033[58;2;255;100;50mCurly\033[59m\033[24m  \033[4:2mDouble\033[24m  \033[9mStrikethrough\033[0m  \033[7mInverse\033[0m"
 echo -e "\n  \033[1m24-bit Truecolor Gradients:\033[0m"
@@ -59,8 +60,8 @@ done
 printf "\033[0m\n\n"
 echo -e "  \033[1mProcedural Box-Drawing & Block Elements:\033[0m"
 echo -e "  \033[38;2;80;200;255m┌──────────────────────────────┬──────────────────────────────┐\033[0m"
-echo -e "  \033[38;2;80;200;255m│\033[0m  \033[1;32m✓\033[0m Single-Pixel Precision     \033[38;2;80;200;255m│\033[0m  \033[1;33m⚡\033[0m Zero Allocation Event Loop \033[38;2;80;200;255m│\033[0m"
-echo -e "  \033[38;2;80;200;255m│\033[0m  \033[1;35m●\033[0m Sub-40 MB Steady RSS       \033[38;2;80;200;255m│\033[0m  \033[1;34m★\033[0m Goose + Pixman C Engine    \033[38;2;80;200;255m│\033[0m"
+echo -e "  \033[38;2;80;200;255m│\033[0m  \033[1;32m✓\033[0m Single-Pixel Precision    \033[38;2;80;200;255m│\033[0m \033[1;33m⚡\033[0m Zero Allocation Event Loop\033[38;2;80;200;255m│\033[0m"
+echo -e "  \033[38;2;80;200;255m│\033[0m  \033[1;35m●\033[0m Sub-40 MB Steady RSS      \033[38;2;80;200;255m│\033[0m \033[1;34m★\033[0m Goose + Pixman C Engine    \033[38;2;80;200;255m│\033[0m"
 echo -e "  \033[38;2;80;200;255m└──────────────────────────────┴──────────────────────────────┘\033[0m"
 echo -e "  \033[38;2;255;180;50m ▂▃▄▅▆▇█  █▇▆▅▄▃▂   ▌▍▎▏   ▏▎▍▌  ░▒▓█\033[0m"
 sleep 5

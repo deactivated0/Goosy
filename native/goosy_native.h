@@ -123,7 +123,8 @@ enum {
     GOOSY_POLL_PTY     = 1 << 1,
     GOOSY_POLL_SIGNAL  = 1 << 2,
     GOOSY_POLL_PTY_HUP = 1 << 3,
-    GOOSY_POLL_TIMER   = 1 << 4
+    GOOSY_POLL_TIMER   = 1 << 4,
+    GOOSY_POLL_AUX     = 1 << 5
 };
 
 /* -------------------------------------------------------------------------
@@ -157,6 +158,10 @@ int32_t goosy_poll_wait(int32_t timeout_ms);
 int32_t goosy_poll_terminated(void);
 void    goosy_poll_arm_repeat(int32_t delay_ms, int32_t interval_ms);
 void    goosy_poll_disarm_repeat(void);
+typedef void (*goosy_poll_aux_cb_t)(int32_t fd, uint32_t events);
+int32_t goosy_poll_watch_fd(int32_t fd, uint32_t events);
+void    goosy_poll_unwatch_fd(int32_t fd);
+void    goosy_poll_set_aux_handler(goosy_poll_aux_cb_t cb);
 void    goosy_poll_close(void);
 int64_t goosy_time_monotonic_ns(void);
 
@@ -199,6 +204,8 @@ int64_t goosy_wl_clipboard_read(goosy_bytes_t out_buf);
 int32_t goosy_wl_primary_set(goosy_const_bytes_t text);
 int32_t goosy_wl_primary_request(void);
 int64_t goosy_wl_primary_read(goosy_bytes_t out_buf);
+void    goosy_wl_clipboard_service(void);
+int32_t goosy_wl_clipboard_next_timeout_ms(void);
 void    goosy_wl_close(void);
 void    goosy_wl_update_opaque_region(int32_t width, int32_t height);
 
@@ -251,6 +258,10 @@ int32_t goosy_font_resize(int32_t size_pt, int32_t dpi);
 int32_t goosy_font_cell_width(void);
 int32_t goosy_font_cell_height(void);
 int32_t goosy_font_baseline(void);
+int32_t goosy_font_ui_cell_width(void);
+int32_t goosy_font_ui_cell_height(void);
+int32_t goosy_font_ui_baseline(void);
+uint32_t goosy_font_generation(void);
 const goosy_glyph_t *goosy_font_get_glyph(uint32_t codepoint, uint8_t style_flags);
 const goosy_glyph_t *goosy_font_shape_ligature(const uint32_t *cps, int32_t len, uint8_t style_flags);
 int32_t             goosy_font_is_rtl(uint32_t cp);

@@ -21,7 +21,8 @@ enum {
     TAG_WAYLAND = 1,
     TAG_PTY     = 2,
     TAG_SIGNAL  = 3,
-    TAG_TIMER   = 4
+    TAG_TIMER   = 4,
+    TAG_AUX     = 5
 };
 
 static int g_epfd     = -1;
@@ -30,6 +31,34 @@ static int g_pty_fd   = -1;
 static int g_timer_fd = -1;
 static uint32_t g_pty_events = EPOLLIN;
 static volatile int g_terminated = 0;
+static goosy_poll_aux_cb_t g_aux_cb = NULL;
+
+void goosy_poll_set_aux_handler(goosy_poll_aux_cb_t cb) {
+    g_aux_cb = cb;
+}
+
+int32_t goosy_poll_watch_fd(int32_t fd, uint32_t events) {
+    if (g_epfd < 0 || fd < 0) {
+        return -1;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = events;
+    ev.data.u64 = ((uint64_t)(uint32_t)fd << 32) | (uint64_t)TAG_AUX;
+    if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        if (errno == EEXIST) {
+            return epoll_ctl(g_epfd, EPOLL_CTL_MOD, fd, &ev) == 0 ? 0 : -1;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+void goosy_poll_unwatch_fd(int32_t fd) {
+    if (g_epfd >= 0 && fd >= 0) {
+        epoll_ctl(g_epfd, EPOLL_CTL_DEL, fd, NULL);
+    }
+}
 
 int32_t goosy_poll_terminated(void) {
     return g_terminated;
@@ -56,6 +85,8 @@ void goosy_poll_disarm_repeat(void) {
 }
 
 int32_t goosy_poll_init(int32_t wl_fd, int32_t pty_fd) {
+    signal(SIGPIPE, SIG_IGN);
+
     g_epfd = epoll_create1(EPOLL_CLOEXEC);
     if (g_epfd < 0) {
         return -1;
@@ -84,7 +115,7 @@ int32_t goosy_poll_init(int32_t wl_fd, int32_t pty_fd) {
     memset(&ev, 0, sizeof(ev));
 
     ev.events = EPOLLIN;
-    ev.data.u32 = TAG_SIGNAL;
+    ev.data.u64 = TAG_SIGNAL;
     if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_sigfd, &ev) < 0) {
         goosy_poll_close();
         return -1;
@@ -92,7 +123,7 @@ int32_t goosy_poll_init(int32_t wl_fd, int32_t pty_fd) {
 
     if (wl_fd >= 0) {
         ev.events = EPOLLIN;
-        ev.data.u32 = TAG_WAYLAND;
+        ev.data.u64 = TAG_WAYLAND;
         if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, wl_fd, &ev) < 0) {
             goosy_poll_close();
             return -1;
@@ -103,7 +134,7 @@ int32_t goosy_poll_init(int32_t wl_fd, int32_t pty_fd) {
         g_pty_fd = pty_fd;
         g_pty_events = EPOLLIN;
         ev.events = EPOLLIN;
-        ev.data.u32 = TAG_PTY;
+        ev.data.u64 = TAG_PTY;
         if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, pty_fd, &ev) < 0) {
             goosy_poll_close();
             return -1;
@@ -113,7 +144,7 @@ int32_t goosy_poll_init(int32_t wl_fd, int32_t pty_fd) {
     g_timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (g_timer_fd >= 0) {
         ev.events = EPOLLIN;
-        ev.data.u32 = TAG_TIMER;
+        ev.data.u64 = TAG_TIMER;
         if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_timer_fd, &ev) < 0) {
             close(g_timer_fd);
             g_timer_fd = -1;
@@ -134,16 +165,16 @@ int32_t goosy_poll_wait(int32_t timeout_ms) {
             struct epoll_event ev;
             memset(&ev, 0, sizeof(ev));
             ev.events = wanted;
-            ev.data.u32 = TAG_PTY;
+            ev.data.u64 = TAG_PTY;
             epoll_ctl(g_epfd, EPOLL_CTL_MOD, g_pty_fd, &ev);
             g_pty_events = wanted;
         }
     }
 
-    struct epoll_event events[8];
+    struct epoll_event events[16];
     int n;
     do {
-        n = epoll_wait(g_epfd, events, 8, timeout_ms);
+        n = epoll_wait(g_epfd, events, 16, timeout_ms);
     } while (n < 0 && errno == EINTR);
 
     if (n < 0) {
@@ -155,7 +186,7 @@ int32_t goosy_poll_wait(int32_t timeout_ms) {
 
     int32_t mask = 0;
     for (int i = 0; i < n; i++) {
-        uint32_t tag = events[i].data.u32;
+        uint32_t tag = (uint32_t)(events[i].data.u64 & 0xFFFFFFFFU);
         uint32_t evs = events[i].events;
         if (tag == TAG_WAYLAND) {
             mask |= GOOSY_POLL_WAYLAND;
@@ -183,6 +214,12 @@ int32_t goosy_poll_wait(int32_t timeout_ms) {
                 (void)exp;
             }
             mask |= GOOSY_POLL_TIMER;
+        } else if (tag == TAG_AUX) {
+            int32_t aux_fd = (int32_t)(events[i].data.u64 >> 32);
+            mask |= GOOSY_POLL_AUX;
+            if (g_aux_cb) {
+                g_aux_cb(aux_fd, evs);
+            }
         }
     }
     return mask;

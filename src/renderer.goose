@@ -9,6 +9,7 @@ import src.config;
 import src.ffi;
 import src.modes;
 import src.screen;
+import src.utf8;
 
 let BTN_NONE: i32  = 0;
 let BTN_MIN: i32   = 1;
@@ -64,11 +65,9 @@ fn draw_title_bar(s: screen::Screen&, cfg: config::Config&, focused: bool,
                   hover_btn: i32, pressed_btn: i32, scale: i32,
                   win_w: i32, title_h: i32, cell_w: i32, cell_h: i32) {
     let bar_bg: u32 = 0x000000;
-    let border_col: u32 = 0x1A1A1A;
 
-    // 1. Title bar background and bottom subtle border
+    // 1. Clean title bar background (no separator border beneath the bar)
     ffi::render_fill_rect(0, 0, win_w, title_h, bar_bg);
-    ffi::render_fill_rect(0, title_h - 1, win_w, 1, border_col);
 
     let btn_w = 38 * scale;
     let btn_max_x = win_w - 3 * btn_w;
@@ -91,27 +90,46 @@ fn draw_title_bar(s: screen::Screen&, cfg: config::Config&, focused: bool,
 
     let title_bytes: const u8[:] = if s.title.len > 0 { s.title } else { cfg.title };
     let title_fg: u32 = if focused { 0xEAEAEA } else { 0x666666 };
-    let ty = if title_h > cell_h { (title_h - cell_h) / 2 } else { 0 };
+    let ui_cw = ffi::font_ui_cell_width();
+    let ui_ch = ffi::font_ui_cell_height();
+    let ty = if title_h > ui_ch { (title_h - ui_ch) / 2 } else { 0 };
 
-    // Center title text in the middle of the title bar
-    let title_len = title_bytes.len as! i32;
-    let total_title_w = title_len * cell_w;
+    // Decode UTF-8 title incrementally so multi-byte spinners/emojis render accurately
+    var title_cps: u32[..256] = [];
+    var total_cols: i32 = 0;
+    var dec = utf8::Decoder { .. };
+    for i in 0..title_bytes.len {
+        let cp, ready = utf8::feed(dec, title_bytes[i]);
+        if ready {
+            let cw = utf8::cell_width(cp);
+            if cw > 0 && title_cps.len < 256 {
+                title_cps.push(cp);
+                total_cols += cw;
+            }
+        }
+    }
+
+    // Center title text in the middle of the title bar using decoded display width
+    let total_title_w = total_cols * ui_cw;
     var tx = (win_w - total_title_w) / 2;
     let min_tx = icon_x + icon_sz + 8 * scale;
     let max_tx = btn_max_x - 8 * scale;
     if tx < min_tx { tx = min_tx; }
 
-    for i in 0..title_bytes.len {
-        if tx + cell_w >= max_tx { break; }
-        ffi::render_cell(tx, ty, cell_w, cell_h, title_bytes[i], title_fg, bar_bg, 0, 1);
-        tx += cell_w;
+    for i in 0..title_cps.len {
+        let cp = title_cps[i];
+        let span = utf8::cell_width(cp);
+        let adv_w = span * ui_cw;
+        if tx + adv_w > max_tx { break; }
+        ffi::render_cell_ext(tx, ty, ui_cw, ui_ch, cp, 0, title_fg, 0xFFFFFFFF, 0x80, span, 0, 0);
+        tx += adv_w;
     }
 
     // 3. Minimize button
     let min_x = win_w - 3 * btn_w;
     if hover_btn == BTN_MIN {
         let min_bg: u32 = if pressed_btn == BTN_MIN { 0x282828 } else { 0x1A1A1A };
-        ffi::render_fill_rect(min_x, 0, btn_w, title_h - 1, min_bg);
+        ffi::render_fill_rect(min_x, 0, btn_w, title_h, min_bg);
     }
     let icon_w = 10 * scale;
     let icon_fg: u32 = if focused { 0xEAEAEA } else { 0x777777 };
@@ -123,7 +141,7 @@ fn draw_title_bar(s: screen::Screen&, cfg: config::Config&, focused: bool,
     let max_x = win_w - 2 * btn_w;
     if hover_btn == BTN_MAX {
         let max_bg: u32 = if pressed_btn == BTN_MAX { 0x282828 } else { 0x1A1A1A };
-        ffi::render_fill_rect(max_x, 0, btn_w, title_h - 1, max_bg);
+        ffi::render_fill_rect(max_x, 0, btn_w, title_h, max_bg);
     }
     let max_sz = 10 * scale;
     let max_ix = max_x + (btn_w - max_sz) / 2;
@@ -156,7 +174,7 @@ fn draw_title_bar(s: screen::Screen&, cfg: config::Config&, focused: bool,
     let cls_x = win_w - btn_w;
     if hover_btn == BTN_CLOSE {
         let cls_bg: u32 = if pressed_btn == BTN_CLOSE { 0xBF0F1D } else { 0xE81123 };
-        ffi::render_fill_rect(cls_x, 0, btn_w, title_h - 1, cls_bg);
+        ffi::render_fill_rect(cls_x, 0, btn_w, title_h, cls_bg);
     }
     let cls_fg: u32 = if hover_btn == BTN_CLOSE { 0xFFFFFF } else if focused { 0xEAEAEA } else { 0x888888 };
     let cls_sz = 10 * scale;
@@ -215,6 +233,15 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
         if !row_dirty { continue; }
 
         let py = title_h + pad_px + row * cell_h;
+        if !is_full {
+            if pad_px > 0 {
+                ffi::render_fill_rect(0, py, pad_px, cell_h, cfg.palette.bg);
+            }
+            let right_x = pad_px + s.cols * cell_w;
+            if right_x < win_w {
+                ffi::render_fill_rect(right_x, py, win_w - right_x, cell_h, cfg.palette.bg);
+            }
+        }
         let phys_r = if is_live { screen::phys_row(s, row) } else { 0 };
         let row_base = (phys_r as i64) * s.cols;
 
@@ -293,7 +320,8 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
         if style == config::CURSOR_BLOCK {
             let cell = screen::visible_cell(s, s.cx, s.cy);
             let cp = if cell.cp > 0x20 { cell.cp } else { 0 };
-            ffi::render_cell(cx_px, cy_px, cell_w, cell_h, cp, cfg.palette.bg, cfg.palette.cursor, 0, 1);
+            let span: i32 = if cell.width == 2 { 2 } else { 1 };
+            ffi::render_cell(cx_px, cy_px, cell_w, cell_h, cp, cfg.palette.bg, cfg.palette.cursor, 0, span);
         } else {
             ffi::render_cursor(cx_px, cy_px, cell_w, cell_h, cfg.palette.cursor, style);
         }

@@ -342,16 +342,17 @@ static void pixman_cell_ext(int32_t px, int32_t py, int32_t cell_w, int32_t cell
     if (render_procedural_glyph(px, py, total_w, cell_h, codepoint, fg_rgb, bg_rgb)) {
         /* handled procedurally with pixel precision */
     } else if (codepoint > 0x20U) {
-        uint8_t style = (uint8_t)(attr_flags & 0x03U);
+        uint8_t style = (uint8_t)(attr_flags & 0x83U);
+        int32_t bl = (style & 0x80U) ? goosy_font_ui_baseline() : goosy_font_baseline();
         bool shaped = false;
 
         /* Try HarfBuzz ligature/combining mark shaping */
-        if (combining != 0) {
+        if (combining != 0 && !(style & 0x80U)) {
             uint32_t cps[2] = { codepoint, combining };
             const goosy_glyph_t *sh = goosy_font_shape_ligature(cps, 2, style);
             if (sh && sh->bitmap && sh->width > 0 && sh->height > 0) {
                 int32_t gx = px + sh->bearing_x;
-                int32_t gy = py + goosy_font_baseline() - sh->bearing_y;
+                int32_t gy = py + bl - sh->bearing_y;
                 blend_glyph_a8(gx, gy, sh, fg_rgb);
                 shaped = true;
             }
@@ -361,7 +362,7 @@ static void pixman_cell_ext(int32_t px, int32_t py, int32_t cell_w, int32_t cell
             const goosy_glyph_t *g = goosy_font_get_glyph(codepoint, style);
             if (g && g->bitmap && g->width > 0 && g->height > 0) {
                 int32_t gx = px + g->bearing_x;
-                int32_t gy = py + goosy_font_baseline() - g->bearing_y;
+                int32_t gy = py + bl - g->bearing_y;
                 if (g->is_color) {
                     pixman_image_t *dst_img = get_cur_pixman_img();
                     if (dst_img) {

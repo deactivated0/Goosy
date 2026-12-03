@@ -99,9 +99,20 @@ static uint32_t g_active_image_idx = 0;
 
 static vk_atlas_slot_t g_atlas_slots[MAX_VK_ATLAS_SLOTS];
 static int32_t         g_atlas_slot_count = 0;
-static int32_t         g_atlas_cur_x = 1;
-static int32_t         g_atlas_cur_y = 1;
+static int32_t         g_atlas_cur_x = 2;
+static int32_t         g_atlas_cur_y = 2;
 static int32_t         g_atlas_row_h = 0;
+static uint32_t        g_atlas_font_gen = 0;
+static bool            g_atlas_layout_initialized = false;
+
+static void vk_reset_atlas(uint32_t font_gen) {
+    memset(g_atlas_slots, 0, sizeof(g_atlas_slots));
+    g_atlas_slot_count = 0;
+    g_atlas_cur_x = 2;
+    g_atlas_cur_y = 2;
+    g_atlas_row_h = 0;
+    g_atlas_font_gen = font_gen;
+}
 
 static uint32_t find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags props) {
     VkPhysicalDeviceMemoryProperties mem_props;
@@ -686,6 +697,9 @@ static bool vk_init(void) {
     vkCreateSemaphore(g_vk_device, &sci_sem, NULL, &g_vk_sem_rendered);
     vkCreateFence(g_vk_device, &fci, NULL, &g_vk_fence);
 
+    g_atlas_layout_initialized = false;
+    vk_reset_atlas(0);
+
     return true;
 }
 
@@ -723,15 +737,15 @@ static vk_atlas_slot_t *vk_get_or_upload_glyph(uint32_t cp, uint8_t style) {
     const goosy_glyph_t *g = goosy_font_get_glyph(cp, style);
     if (!g || !g->bitmap || g->width <= 0 || g->height <= 0) return NULL;
 
-    if (g_atlas_cur_x + g->width + 1 >= VK_ATLAS_SIZE) {
-        g_atlas_cur_x = 1;
-        g_atlas_cur_y += g_atlas_row_h + 1;
+    if (g_atlas_cur_x + g->width + 2 >= VK_ATLAS_SIZE) {
+        g_atlas_cur_x = 2;
+        g_atlas_cur_y += g_atlas_row_h + 2;
         g_atlas_row_h = 0;
     }
-    if (g_atlas_cur_y + g->height + 1 >= VK_ATLAS_SIZE) {
+    if (g_atlas_cur_y + g->height + 2 >= VK_ATLAS_SIZE) {
         g_atlas_slot_count = 0;
-        g_atlas_cur_x = 1;
-        g_atlas_cur_y = 1;
+        g_atlas_cur_x = 2;
+        g_atlas_cur_y = 2;
         g_atlas_row_h = 0;
     }
     if (g_atlas_slot_count >= MAX_VK_ATLAS_SLOTS) {
@@ -740,12 +754,15 @@ static vk_atlas_slot_t *vk_get_or_upload_glyph(uint32_t cp, uint8_t style) {
 
     int32_t gx = g_atlas_cur_x;
     int32_t gy = g_atlas_cur_y;
+    int32_t pad_w = g->width + 2;
+    int32_t pad_h = g->height + 2;
 
-    if (g_vk_staging_ptr) {
+    if (g_vk_staging_ptr && (size_t)pad_w * (size_t)pad_h <= (size_t)VK_ATLAS_SIZE * VK_ATLAS_SIZE) {
+        memset(g_vk_staging_ptr, 0, (size_t)pad_w * (size_t)pad_h);
         if (g->is_color) {
             for (int32_t r = 0; r < g->height; r++) {
                 const uint8_t *src_row = g->bitmap + (size_t)r * (size_t)g->stride;
-                uint8_t *dst_row = g_vk_staging_ptr + (size_t)r * (size_t)g->width;
+                uint8_t *dst_row = g_vk_staging_ptr + (size_t)(r + 1) * (size_t)pad_w + 1;
                 for (int32_t c = 0; c < g->width; c++) {
                     uint8_t b = src_row[c * 4 + 0];
                     uint8_t gr = src_row[c * 4 + 1];
@@ -757,11 +774,12 @@ static vk_atlas_slot_t *vk_get_or_upload_glyph(uint32_t cp, uint8_t style) {
             }
         } else {
             for (int32_t r = 0; r < g->height; r++) {
-                memcpy(g_vk_staging_ptr + (size_t)r * (size_t)g->width, g->bitmap + (size_t)r * (size_t)g->stride, (size_t)g->width);
+                memcpy(g_vk_staging_ptr + (size_t)(r + 1) * (size_t)pad_w + 1,
+                       g->bitmap + (size_t)r * (size_t)g->stride, (size_t)g->width);
             }
         }
 
-        /* One-time copy command to atlas image */
+        /* One-time copy command to atlas image (includes 1px zero-alpha guard border) */
         VkCommandBuffer cb;
         VkCommandBufferAllocateInfo cbai = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -777,7 +795,6 @@ static vk_atlas_slot_t *vk_get_or_upload_glyph(uint32_t cp, uint8_t style) {
         };
         vkBeginCommandBuffer(cb, &cbbi);
 
-        static bool g_atlas_layout_initialized = false;
         VkImageMemoryBarrier imb = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = g_atlas_layout_initialized ? VK_ACCESS_SHADER_READ_BIT : 0,
@@ -794,11 +811,11 @@ static vk_atlas_slot_t *vk_get_or_upload_glyph(uint32_t cp, uint8_t style) {
 
         VkBufferImageCopy bic = {
             .bufferOffset = 0,
-            .bufferRowLength = (uint32_t)g->width,
-            .bufferImageHeight = (uint32_t)g->height,
+            .bufferRowLength = (uint32_t)pad_w,
+            .bufferImageHeight = (uint32_t)pad_h,
             .imageSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
-            .imageOffset = { gx, gy, 0 },
-            .imageExtent = { (uint32_t)g->width, (uint32_t)g->height, 1 }
+            .imageOffset = { gx - 1, gy - 1, 0 },
+            .imageExtent = { (uint32_t)pad_w, (uint32_t)pad_h, 1 }
         };
         vkCmdCopyBufferToImage(cb, g_vk_staging_buf, g_vk_atlas_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
 
@@ -833,7 +850,7 @@ static vk_atlas_slot_t *vk_get_or_upload_glyph(uint32_t cp, uint8_t style) {
     slot->width = g->width;
     slot->height = g->height;
 
-    g_atlas_cur_x += g->width + 1;
+    g_atlas_cur_x += g->width + 2;
     if (g->height > g_atlas_row_h) g_atlas_row_h = g->height;
     return slot;
 }
@@ -1007,11 +1024,12 @@ static void vk_cell_ext(int32_t px, int32_t py, int32_t cell_w, int32_t cell_h,
     if (vk_render_procedural_glyph(px, py, total_w, cell_h, codepoint, fg_rgb, bg_rgb)) {
         /* rendered procedurally with pixel precision */
     } else if (codepoint > 0x20U) {
-        uint8_t style = (uint8_t)(attr_flags & 0x03U);
+        uint8_t style = (uint8_t)(attr_flags & 0x83U);
+        int32_t bl = (style & 0x80U) ? goosy_font_ui_baseline() : goosy_font_baseline();
         vk_atlas_slot_t *slot = vk_get_or_upload_glyph(codepoint, style);
         if (slot) {
             float gx = (float)(px + slot->bearing_x);
-            float gy = (float)(py + goosy_font_baseline() - slot->bearing_y);
+            float gy = (float)(py + bl - slot->bearing_y);
             uint32_t argb = 0xFF000000U | (fg_rgb & 0x00FFFFFFU);
             vk_push_quad(gx, gy, (float)slot->width, (float)slot->height,
                          slot->u0, slot->v0, slot->u1, slot->v1, argb);
@@ -1114,6 +1132,13 @@ static void vk_resize(int32_t width_px, int32_t height_px, int32_t scale);
 
 static int32_t vk_begin(uint32_t bg_rgb) {
     if (!g_vk_device || !g_vk_swapchain) return -1;
+
+    uint32_t fgen = goosy_font_generation();
+    if (g_atlas_font_gen != fgen ||
+        g_atlas_cur_y > (VK_ATLAS_SIZE * 3) / 4 ||
+        g_atlas_slot_count >= (MAX_VK_ATLAS_SLOTS * 3) / 4) {
+        vk_reset_atlas(fgen);
+    }
 
     vkWaitForFences(g_vk_device, 1, &g_vk_fence, VK_TRUE, UINT64_MAX);
     vkResetFences(g_vk_device, 1, &g_vk_fence);
@@ -1265,6 +1290,8 @@ static void vk_cleanup(void) {
     }
     if (g_vk_surface)  { vkDestroySurfaceKHR(g_vk_instance, g_vk_surface, NULL); g_vk_surface = VK_NULL_HANDLE; }
     if (g_vk_instance) { vkDestroyInstance(g_vk_instance, NULL); g_vk_instance = VK_NULL_HANDLE; }
+    g_atlas_layout_initialized = false;
+    vk_reset_atlas(0);
 }
 
 goosy_renderer_backend_t g_backend_vk = {

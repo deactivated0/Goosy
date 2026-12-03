@@ -16,8 +16,10 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -106,8 +108,59 @@ static int64_t  g_clip_copy_len = 0;
 static uint8_t  g_clip_paste_buf[GOOSY_CLIP_MAX];
 static int64_t  g_clip_paste_len = 0;
 
-static uint8_t  g_primary_buf[GOOSY_CLIP_MAX];
-static int64_t  g_primary_len = 0;
+static uint8_t  g_primary_copy_buf[GOOSY_CLIP_MAX];
+static int64_t  g_primary_copy_len = 0;
+static uint8_t  g_primary_paste_buf[GOOSY_CLIP_MAX];
+static int64_t  g_primary_paste_len = 0;
+
+enum {
+    GOOSY_MIME_UTF8_CHARSET = 1u << 0,
+    GOOSY_MIME_UTF8_STRING  = 1u << 1,
+    GOOSY_MIME_TEXT_PLAIN   = 1u << 2,
+    GOOSY_MIME_URI_LIST     = 1u << 3
+};
+
+#define GOOSY_MAX_OFFERS 16
+typedef struct {
+    void     *offer;
+    uint32_t  mime_mask;
+} offer_track_t;
+
+static offer_track_t g_offers[GOOSY_MAX_OFFERS];
+static uint32_t      g_offer_evict_idx = 0;
+
+typedef struct {
+    int      fd;
+    uint8_t *buf;
+    int64_t *len_ptr;
+    int64_t  write_len;
+    int64_t  cap;
+    int32_t  ev_type;
+    int64_t  start_ns;
+    int64_t  last_data_ns;
+    bool     active;
+} clip_in_xfer_t;
+
+typedef struct {
+    int      fd;
+    uint8_t *buf;
+    int64_t  off;
+    int64_t  len;
+    int64_t  last_io_ns;
+    bool     active;
+} clip_out_xfer_t;
+
+static clip_in_xfer_t g_clip_in = {
+    .fd = -1, .buf = g_clip_paste_buf, .len_ptr = &g_clip_paste_len,
+    .cap = GOOSY_CLIP_MAX, .ev_type = GOOSY_EV_CLIPBOARD_DATA
+};
+static clip_in_xfer_t g_prim_in = {
+    .fd = -1, .buf = g_primary_paste_buf, .len_ptr = &g_primary_paste_len,
+    .cap = GOOSY_CLIP_MAX, .ev_type = GOOSY_EV_PRIMARY_DATA
+};
+
+#define GOOSY_MAX_CLIP_OUT 4
+static clip_out_xfer_t g_clip_outs[GOOSY_MAX_CLIP_OUT];
 
 static void push_ev(const goosy_ev_t *ev) {
     uint32_t next = (g_ev_tail + 1U) % GOOSY_EV_QUEUE_CAP;
@@ -520,23 +573,263 @@ static const struct wl_touch_listener g_touch_listener = {
 };
 
 /* -------------------------------------------------------------------------
- * Wayland Clipboard (wl_data_device) & Primary Selection
+ * Wayland Clipboard (wl_data_device) & Primary Selection (Non-Blocking I/O)
  * ------------------------------------------------------------------------- */
+#define CLIP_STALL_IDLE_NS   350000000LL   /* 350ms without EOF after partial read */
+#define CLIP_STALL_EMPTY_NS  1500000000LL  /* 1.5s stalled with zero bytes */
+#define CLIP_OUT_TIMEOUT_NS  3000000000LL  /* 3s stalled outgoing write */
+
+static uint32_t mime_bit(const char *mime) {
+    if (!mime) return 0;
+    if (strcmp(mime, "text/plain;charset=utf-8") == 0) return GOOSY_MIME_UTF8_CHARSET;
+    if (strcmp(mime, "UTF8_STRING") == 0)              return GOOSY_MIME_UTF8_STRING;
+    if (strcmp(mime, "text/plain") == 0)               return GOOSY_MIME_TEXT_PLAIN;
+    if (strcmp(mime, "text/uri-list") == 0)            return GOOSY_MIME_URI_LIST;
+    return 0;
+}
+
+static void offer_track_reset(void *offer) {
+    if (!offer) return;
+    for (int i = 0; i < GOOSY_MAX_OFFERS; i++) {
+        if (g_offers[i].offer == offer) {
+            g_offers[i].mime_mask = 0;
+            return;
+        }
+    }
+    for (int i = 0; i < GOOSY_MAX_OFFERS; i++) {
+        if (g_offers[i].offer == NULL) {
+            g_offers[i].offer = offer;
+            g_offers[i].mime_mask = 0;
+            return;
+        }
+    }
+    for (int k = 0; k < GOOSY_MAX_OFFERS; k++) {
+        uint32_t idx = (g_offer_evict_idx + (uint32_t)k) % GOOSY_MAX_OFFERS;
+        if (g_offers[idx].offer != g_clip_offer && g_offers[idx].offer != g_prim_offer) {
+            g_offers[idx].offer = offer;
+            g_offers[idx].mime_mask = 0;
+            g_offer_evict_idx = (idx + 1U) % GOOSY_MAX_OFFERS;
+            return;
+        }
+    }
+}
+
+static void offer_track_add_mime(void *offer, const char *mime) {
+    uint32_t bit = mime_bit(mime);
+    if (!offer || bit == 0) return;
+    for (int i = 0; i < GOOSY_MAX_OFFERS; i++) {
+        if (g_offers[i].offer == offer) {
+            g_offers[i].mime_mask |= bit;
+            return;
+        }
+    }
+}
+
+static uint32_t offer_track_find_mask(void *offer) {
+    if (!offer) return 0;
+    for (int i = 0; i < GOOSY_MAX_OFFERS; i++) {
+        if (g_offers[i].offer == offer) return g_offers[i].mime_mask;
+    }
+    return 0;
+}
+
+static void offer_track_clear(void *offer) {
+    if (!offer) return;
+    for (int i = 0; i < GOOSY_MAX_OFFERS; i++) {
+        if (g_offers[i].offer == offer) {
+            g_offers[i].offer = NULL;
+            g_offers[i].mime_mask = 0;
+        }
+    }
+}
+
+static const char *pick_text_mime(void *offer, bool *unsupported_only) {
+    *unsupported_only = false;
+    uint32_t mask = offer_track_find_mask(offer);
+    if (mask & GOOSY_MIME_UTF8_CHARSET) return "text/plain;charset=utf-8";
+    if (mask & GOOSY_MIME_UTF8_STRING)  return "UTF8_STRING";
+    if (mask & GOOSY_MIME_TEXT_PLAIN)   return "text/plain";
+    if (mask & GOOSY_MIME_URI_LIST)     return "text/uri-list";
+    if (mask != 0) {
+        *unsupported_only = true;
+        return NULL;
+    }
+    return "text/plain;charset=utf-8";
+}
+
+static void finish_in_xfer(clip_in_xfer_t *x, bool emit_if_nonempty) {
+    if (!x->active) return;
+    if (x->fd >= 0) {
+        goosy_poll_unwatch_fd(x->fd);
+        close(x->fd);
+        x->fd = -1;
+    }
+    x->active = false;
+    if (emit_if_nonempty && x->write_len > 0) {
+        *x->len_ptr = x->write_len;
+        push_ev3(x->ev_type, (int32_t)x->write_len, 0, 0);
+    }
+    x->write_len = 0;
+}
+
+static void cancel_in_xfer(clip_in_xfer_t *x) {
+    finish_in_xfer(x, false);
+}
+
+static void drain_in_xfer(clip_in_xfer_t *x) {
+    if (!x->active || x->fd < 0) return;
+    while (x->write_len < x->cap) {
+        ssize_t n = read(x->fd, x->buf + x->write_len, (size_t)(x->cap - x->write_len));
+        if (n > 0) {
+            x->write_len += (int64_t)n;
+            x->last_data_ns = goosy_time_monotonic_ns();
+            continue;
+        }
+        if (n == 0) {
+            finish_in_xfer(x, true);
+            return;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return;
+        }
+        finish_in_xfer(x, x->write_len > 0);
+        return;
+    }
+    finish_in_xfer(x, true);
+}
+
+static void finish_out_xfer(clip_out_xfer_t *o) {
+    if (!o->active) return;
+    if (o->fd >= 0) {
+        goosy_poll_unwatch_fd(o->fd);
+        close(o->fd);
+        o->fd = -1;
+    }
+    free(o->buf);
+    o->buf = NULL;
+    o->off = 0;
+    o->len = 0;
+    o->active = false;
+}
+
+static void pump_out_xfer(clip_out_xfer_t *o) {
+    if (!o->active || o->fd < 0) return;
+    while (o->off < o->len) {
+        ssize_t n = write(o->fd, o->buf + o->off, (size_t)(o->len - o->off));
+        if (n > 0) {
+            o->off += (int64_t)n;
+            o->last_io_ns = goosy_time_monotonic_ns();
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        finish_out_xfer(o);
+        return;
+    }
+    finish_out_xfer(o);
+}
+
+static void wl_aux_fd_cb(int32_t fd, uint32_t events) {
+    (void)events;
+    if (g_clip_in.active && g_clip_in.fd == fd) {
+        drain_in_xfer(&g_clip_in);
+        return;
+    }
+    if (g_prim_in.active && g_prim_in.fd == fd) {
+        drain_in_xfer(&g_prim_in);
+        return;
+    }
+    for (int i = 0; i < GOOSY_MAX_CLIP_OUT; i++) {
+        if (g_clip_outs[i].active && g_clip_outs[i].fd == fd) {
+            pump_out_xfer(&g_clip_outs[i]);
+            return;
+        }
+    }
+}
+
+static void start_in_xfer(clip_in_xfer_t *x, int read_fd) {
+    cancel_in_xfer(x);
+    int fl = fcntl(read_fd, F_GETFL);
+    if (fl >= 0 && !(fl & O_NONBLOCK)) {
+        (void)fcntl(read_fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    x->fd = read_fd;
+    x->write_len = 0;
+    x->start_ns = goosy_time_monotonic_ns();
+    x->last_data_ns = x->start_ns;
+    x->active = true;
+    goosy_poll_set_aux_handler(wl_aux_fd_cb);
+    (void)goosy_poll_watch_fd(read_fd, EPOLLIN | EPOLLRDHUP | EPOLLHUP);
+    drain_in_xfer(x);
+}
+
+static void send_clip_bytes_nonblock(int32_t fd, const uint8_t *src, int64_t len) {
+    if (fd < 0) return;
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    int64_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, src + off, (size_t)(len - off));
+        if (n > 0) {
+            off += (int64_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int slot = -1;
+            for (int i = 0; i < GOOSY_MAX_CLIP_OUT; i++) {
+                if (!g_clip_outs[i].active) { slot = i; break; }
+            }
+            if (slot >= 0) {
+                int64_t rem = len - off;
+                uint8_t *copy = (uint8_t *)malloc((size_t)rem);
+                if (copy) {
+                    memcpy(copy, src + off, (size_t)rem);
+                    g_clip_outs[slot].fd = fd;
+                    g_clip_outs[slot].buf = copy;
+                    g_clip_outs[slot].off = 0;
+                    g_clip_outs[slot].len = rem;
+                    g_clip_outs[slot].last_io_ns = goosy_time_monotonic_ns();
+                    g_clip_outs[slot].active = true;
+                    goosy_poll_set_aux_handler(wl_aux_fd_cb);
+                    if (goosy_poll_watch_fd(fd, EPOLLOUT) == 0) {
+                        return;
+                    }
+                    finish_out_xfer(&g_clip_outs[slot]);
+                    return;
+                }
+            }
+        }
+        break;
+    }
+    close(fd);
+}
+
+static void data_offer_handle_offer(void *data, struct wl_data_offer *offer, const char *mime) {
+    (void)data;
+    offer_track_add_mime(offer, mime);
+}
+static void data_offer_source_actions(void *d, struct wl_data_offer *o, uint32_t a) { (void)d;(void)o;(void)a; }
+static void data_offer_action(void *d, struct wl_data_offer *o, uint32_t a) { (void)d;(void)o;(void)a; }
+static const struct wl_data_offer_listener g_data_offer_listener = {
+    .offer = data_offer_handle_offer,
+    .source_actions = data_offer_source_actions,
+    .action = data_offer_action,
+};
+
 static void data_source_target(void *data, struct wl_data_source *src, const char *mime) {
     (void)data; (void)src; (void)mime;
 }
 static void data_source_send(void *data, struct wl_data_source *src, const char *mime, int32_t fd) {
     (void)data; (void)src;
-    if (mime && (strcmp(mime, "text/plain;charset=utf-8") == 0 ||
-                 strcmp(mime, "text/plain") == 0 || strcmp(mime, "UTF8_STRING") == 0)) {
-        int64_t off = 0;
-        while (off < g_clip_copy_len) {
-            ssize_t n = write(fd, g_clip_copy_buf + off, (size_t)(g_clip_copy_len - off));
-            if (n <= 0) break;
-            off += (int64_t)n;
-        }
+    if (mime && mime_bit(mime) != 0 && g_clip_copy_len > 0) {
+        send_clip_bytes_nonblock(fd, g_clip_copy_buf, g_clip_copy_len);
+    } else {
+        close(fd);
     }
-    close(fd);
 }
 static void data_source_cancelled(void *data, struct wl_data_source *src) {
     (void)data;
@@ -547,15 +840,27 @@ static const struct wl_data_source_listener g_data_source_listener = {
     .target = data_source_target, .send = data_source_send, .cancelled = data_source_cancelled,
 };
 
-static void data_dev_offer(void *d, struct wl_data_device *dev, struct wl_data_offer *id) { (void)d;(void)dev;(void)id; }
+static void data_dev_offer(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
+    (void)d; (void)dev;
+    if (id) {
+        offer_track_reset(id);
+        wl_data_offer_add_listener(id, &g_data_offer_listener, NULL);
+    }
+}
 static void data_dev_enter(void *d, struct wl_data_device *dev, uint32_t s, struct wl_surface *sf,
-                           wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *id) { (void)d;(void)dev;(void)s;(void)sf;(void)x;(void)y;(void)id; }
+                           wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *id) {
+    (void)d;(void)dev;(void)s;(void)sf;(void)x;(void)y;
+    offer_track_clear(id);
+}
 static void data_dev_leave(void *d, struct wl_data_device *dev) { (void)d;(void)dev; }
 static void data_dev_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_t x, wl_fixed_t y) { (void)d;(void)dev;(void)t;(void)x;(void)y; }
 static void data_dev_drop(void *d, struct wl_data_device *dev) { (void)d;(void)dev; }
 static void data_dev_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
     (void)d; (void)dev;
-    if (g_clip_offer) wl_data_offer_destroy(g_clip_offer);
+    if (g_clip_offer && g_clip_offer != id) {
+        offer_track_clear(g_clip_offer);
+        wl_data_offer_destroy(g_clip_offer);
+    }
     g_clip_offer = id;
 }
 static const struct wl_data_device_listener g_data_dev_listener = {
@@ -571,19 +876,22 @@ static const struct zxdg_toplevel_decoration_v1_listener g_deco_listener = {
     .configure = deco_configure,
 };
 
+static void prim_offer_handle_offer(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime) {
+    (void)data;
+    offer_track_add_mime(offer, mime);
+}
+static const struct zwp_primary_selection_offer_v1_listener g_prim_offer_listener = {
+    .offer = prim_offer_handle_offer,
+};
+
 static void prim_source_send(void *data, struct zwp_primary_selection_source_v1 *src,
                              const char *mime, int32_t fd) {
     (void)data; (void)src;
-    if (mime && (strcmp(mime, "text/plain;charset=utf-8") == 0 ||
-                 strcmp(mime, "text/plain") == 0 || strcmp(mime, "UTF8_STRING") == 0)) {
-        int64_t off = 0;
-        while (off < g_primary_len) {
-            ssize_t n = write(fd, g_primary_buf + off, (size_t)(g_primary_len - off));
-            if (n <= 0) break;
-            off += (int64_t)n;
-        }
+    if (mime && mime_bit(mime) != 0 && g_primary_copy_len > 0) {
+        send_clip_bytes_nonblock(fd, g_primary_copy_buf, g_primary_copy_len);
+    } else {
+        close(fd);
     }
-    close(fd);
 }
 static void prim_source_cancelled(void *data, struct zwp_primary_selection_source_v1 *src) {
     (void)data;
@@ -597,12 +905,19 @@ static const struct zwp_primary_selection_source_v1_listener g_prim_source_liste
 
 static void prim_dev_offer(void *d, struct zwp_primary_selection_device_v1 *dev,
                            struct zwp_primary_selection_offer_v1 *id) {
-    (void)d; (void)dev; (void)id;
+    (void)d; (void)dev;
+    if (id) {
+        offer_track_reset(id);
+        zwp_primary_selection_offer_v1_add_listener(id, &g_prim_offer_listener, NULL);
+    }
 }
 static void prim_dev_selection(void *d, struct zwp_primary_selection_device_v1 *dev,
                                struct zwp_primary_selection_offer_v1 *id) {
     (void)d; (void)dev;
-    if (g_prim_offer) zwp_primary_selection_offer_v1_destroy(g_prim_offer);
+    if (g_prim_offer && g_prim_offer != id) {
+        offer_track_clear(g_prim_offer);
+        zwp_primary_selection_offer_v1_destroy(g_prim_offer);
+    }
     g_prim_offer = id;
 }
 static const struct zwp_primary_selection_device_v1_listener g_prim_dev_listener = {
@@ -669,6 +984,7 @@ static const struct wl_registry_listener g_registry_listener = {
  * ------------------------------------------------------------------------- */
 int32_t goosy_wl_init(goosy_const_bytes_t title, goosy_const_bytes_t app_id,
                      int32_t init_width, int32_t init_height) {
+    signal(SIGPIPE, SIG_IGN);
     if (init_width > 0 && init_width <= GOOSY_MAX_DIM)   g_width  = init_width;
     if (init_height > 0 && init_height <= GOOSY_MAX_DIM) g_height = init_height;
     if (goosy_xkb_init() != 0) return -1;
@@ -785,8 +1101,15 @@ void goosy_wl_set_title(goosy_const_bytes_t title) {
     char buf[256] = "Goosy";
     if (title.data && title.len > 0) {
         int64_t n = title.len < (int64_t)(sizeof(buf) - 1) ? title.len : (int64_t)(sizeof(buf) - 1);
-        memcpy(buf, title.data, (size_t)n);
-        buf[n] = '\0';
+        if (title.len > n) {
+            while (n > 0 && (((uint8_t)title.data[n]) & 0xC0U) == 0x80U) {
+                n--;
+            }
+        }
+        if (n > 0) {
+            memcpy(buf, title.data, (size_t)n);
+            buf[n] = '\0';
+        }
     }
     xdg_toplevel_set_title(g_toplevel, buf);
 }
@@ -875,41 +1198,45 @@ int32_t goosy_wl_clipboard_set(goosy_const_bytes_t text) {
     return 0;
 }
 
+static int64_t read_clip_buffer(uint8_t *buf, int64_t *len_ptr, goosy_bytes_t out_buf) {
+    int64_t total = *len_ptr;
+    if (!out_buf.data || out_buf.len <= 0 || total <= 0) return 0;
+    int64_t n = total < out_buf.len ? total : out_buf.len;
+    memcpy(out_buf.data, buf, (size_t)n);
+    if (n < total) {
+        memmove(buf, buf + n, (size_t)(total - n));
+        *len_ptr = total - n;
+    } else {
+        *len_ptr = 0;
+    }
+    return n;
+}
+
 int32_t goosy_wl_clipboard_request(void) {
     if (!g_clip_offer || !g_display) return -1;
+    bool unsupported_only = false;
+    const char *mime = pick_text_mime(g_clip_offer, &unsupported_only);
+    if (unsupported_only || !mime) return -1;
+
     int fds[2];
-    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
-    wl_data_offer_receive(g_clip_offer, "text/plain;charset=utf-8", fds[1]);
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return -1;
+    wl_data_offer_receive(g_clip_offer, mime, fds[1]);
     close(fds[1]);
     wl_display_flush(g_display);
 
-    g_clip_paste_len = 0;
-    while (g_clip_paste_len < GOOSY_CLIP_MAX) {
-        ssize_t n = read(fds[0], g_clip_paste_buf + g_clip_paste_len,
-                         (size_t)(GOOSY_CLIP_MAX - g_clip_paste_len));
-        if (n <= 0) break;
-        g_clip_paste_len += (int64_t)n;
-    }
-    close(fds[0]);
-    if (g_clip_paste_len > 0) {
-        push_ev3(GOOSY_EV_CLIPBOARD_DATA, (int32_t)g_clip_paste_len, 0, 0);
-    }
+    start_in_xfer(&g_clip_in, fds[0]);
     return (int32_t)g_clip_paste_len;
 }
 
 int64_t goosy_wl_clipboard_read(goosy_bytes_t out_buf) {
-    if (!out_buf.data || out_buf.len <= 0 || g_clip_paste_len <= 0) return 0;
-    int64_t n = g_clip_paste_len < out_buf.len ? g_clip_paste_len : out_buf.len;
-    memcpy(out_buf.data, g_clip_paste_buf, (size_t)n);
-    g_clip_paste_len = 0;
-    return n;
+    return read_clip_buffer(g_clip_paste_buf, &g_clip_paste_len, out_buf);
 }
 
 int32_t goosy_wl_primary_set(goosy_const_bytes_t text) {
     if (!text.data || text.len <= 0) return -1;
     int64_t n = text.len > GOOSY_CLIP_MAX ? GOOSY_CLIP_MAX : text.len;
-    memcpy(g_primary_buf, text.data, (size_t)n);
-    g_primary_len = n;
+    memcpy(g_primary_copy_buf, text.data, (size_t)n);
+    g_primary_copy_len = n;
 
     if (g_prim_mgr && g_prim_dev) {
         if (g_prim_src) {
@@ -931,46 +1258,92 @@ int32_t goosy_wl_primary_set(goosy_const_bytes_t text) {
 
 int32_t goosy_wl_primary_request(void) {
     if (g_prim_offer && g_display) {
+        bool unsupported_only = false;
+        const char *mime = pick_text_mime(g_prim_offer, &unsupported_only);
+        if (unsupported_only || !mime) return -1;
+
         int fds[2];
         if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) == 0) {
-            zwp_primary_selection_offer_v1_receive(g_prim_offer, "text/plain;charset=utf-8", fds[1]);
+            zwp_primary_selection_offer_v1_receive(g_prim_offer, mime, fds[1]);
             close(fds[1]);
             wl_display_flush(g_display);
-
-            g_primary_len = 0;
-            for (int retry = 0; retry < 5 && g_primary_len < GOOSY_CLIP_MAX; retry++) {
-                ssize_t n = read(fds[0], g_primary_buf + g_primary_len, (size_t)(GOOSY_CLIP_MAX - g_primary_len));
-                if (n > 0) {
-                    g_primary_len += (int64_t)n;
-                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    struct timespec ts = { 0, 2000000 }; /* 2ms */
-                    nanosleep(&ts, NULL);
-                } else {
-                    break;
-                }
-            }
-            close(fds[0]);
-            if (g_primary_len > 0) {
-                push_ev3(GOOSY_EV_PRIMARY_DATA, (int32_t)g_primary_len, 0, 0);
-                return (int32_t)g_primary_len;
-            }
+            start_in_xfer(&g_prim_in, fds[0]);
+            return (int32_t)g_primary_paste_len;
         }
     }
-    if (g_primary_len > 0) {
-        push_ev3(GOOSY_EV_PRIMARY_DATA, (int32_t)g_primary_len, 0, 0);
-        return (int32_t)g_primary_len;
+    if (g_primary_copy_len > 0) {
+        memcpy(g_primary_paste_buf, g_primary_copy_buf, (size_t)g_primary_copy_len);
+        g_primary_paste_len = g_primary_copy_len;
+        push_ev3(GOOSY_EV_PRIMARY_DATA, (int32_t)g_primary_paste_len, 0, 0);
+        return (int32_t)g_primary_paste_len;
     }
     return 0;
 }
 
 int64_t goosy_wl_primary_read(goosy_bytes_t out_buf) {
-    if (!out_buf.data || out_buf.len <= 0 || g_primary_len <= 0) return 0;
-    int64_t n = g_primary_len < out_buf.len ? g_primary_len : out_buf.len;
-    memcpy(out_buf.data, g_primary_buf, (size_t)n);
-    return n;
+    return read_clip_buffer(g_primary_paste_buf, &g_primary_paste_len, out_buf);
+}
+
+static void service_in_xfer(clip_in_xfer_t *x, int64_t now_ns) {
+    if (!x->active) return;
+    drain_in_xfer(x);
+    if (!x->active) return;
+    if (x->write_len > 0 && (now_ns - x->last_data_ns) >= CLIP_STALL_IDLE_NS) {
+        finish_in_xfer(x, true);
+    } else if (x->write_len == 0 && (now_ns - x->start_ns) >= CLIP_STALL_EMPTY_NS) {
+        finish_in_xfer(x, false);
+    }
+}
+
+static int32_t in_xfer_remaining_ms(const clip_in_xfer_t *x, int64_t now_ns) {
+    if (!x->active) return -1;
+    int64_t rem_ns = (x->write_len > 0)
+        ? (x->last_data_ns + CLIP_STALL_IDLE_NS - now_ns)
+        : (x->start_ns + CLIP_STALL_EMPTY_NS - now_ns);
+    if (rem_ns <= 0) return 1;
+    int32_t ms = (int32_t)((rem_ns + 999999LL) / 1000000LL);
+    return ms < 1 ? 1 : ms;
+}
+
+void goosy_wl_clipboard_service(void) {
+    int64_t now_ns = goosy_time_monotonic_ns();
+    service_in_xfer(&g_clip_in, now_ns);
+    service_in_xfer(&g_prim_in, now_ns);
+    for (int i = 0; i < GOOSY_MAX_CLIP_OUT; i++) {
+        if (g_clip_outs[i].active) {
+            pump_out_xfer(&g_clip_outs[i]);
+            if (g_clip_outs[i].active && (now_ns - g_clip_outs[i].last_io_ns) >= CLIP_OUT_TIMEOUT_NS) {
+                finish_out_xfer(&g_clip_outs[i]);
+            }
+        }
+    }
+}
+
+int32_t goosy_wl_clipboard_next_timeout_ms(void) {
+    int64_t now_ns = goosy_time_monotonic_ns();
+    int32_t best = in_xfer_remaining_ms(&g_clip_in, now_ns);
+    int32_t pm = in_xfer_remaining_ms(&g_prim_in, now_ns);
+    if (pm > 0 && (best < 0 || pm < best)) best = pm;
+    for (int i = 0; i < GOOSY_MAX_CLIP_OUT; i++) {
+        if (g_clip_outs[i].active) {
+            int64_t rem_ns = g_clip_outs[i].last_io_ns + CLIP_OUT_TIMEOUT_NS - now_ns;
+            int32_t om = rem_ns <= 0 ? 1 : (int32_t)((rem_ns + 999999LL) / 1000000LL);
+            if (om < 1) om = 1;
+            if (best < 0 || om < best) best = om;
+        }
+    }
+    return best;
 }
 
 void goosy_wl_close(void) {
+    cancel_in_xfer(&g_clip_in);
+    cancel_in_xfer(&g_prim_in);
+    for (int i = 0; i < GOOSY_MAX_CLIP_OUT; i++) {
+        finish_out_xfer(&g_clip_outs[i]);
+    }
+    offer_track_clear(g_clip_offer);
+    offer_track_clear(g_prim_offer);
+    goosy_poll_set_aux_handler(NULL);
     destroy_shm_buffer(&g_bufs[0]);
     destroy_shm_buffer(&g_bufs[1]);
     if (g_cursor_surface) { wl_surface_destroy(g_cursor_surface); g_cursor_surface = NULL; }

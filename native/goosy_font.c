@@ -30,6 +30,7 @@ static FT_Face       g_face_reg   = NULL;
 static FT_Face       g_face_bold  = NULL;
 static FT_Face       g_face_ital  = NULL;
 static FT_Face       g_face_emoji = NULL;
+static FT_Face       g_face_ui    = NULL;
 static hb_font_t    *g_hb_reg     = NULL;
 
 static char          g_family[128] = "monospace";
@@ -39,9 +40,16 @@ static int32_t       g_line_space  = 0;
 static int32_t       g_cell_w      = 8;
 static int32_t       g_cell_h      = 16;
 static int32_t       g_baseline    = 12;
+static int32_t       g_ui_cell_w   = 8;
+static int32_t       g_ui_cell_h   = 18;
+static int32_t       g_ui_baseline = 14;
+static uint32_t      g_font_gen    = 1;
 
 #define MAX_FALLBACK_FACES 16
 static FT_Face g_fallback_faces[MAX_FALLBACK_FACES];
+static int32_t g_fallback_pt[MAX_FALLBACK_FACES];
+static int32_t g_fallback_dpi[MAX_FALLBACK_FACES];
+static int32_t g_fallback_h[MAX_FALLBACK_FACES];
 static int32_t g_fallback_count = 0;
 
 static inline bool is_wide_char(uint32_t cp) {
@@ -90,19 +98,125 @@ static inline bool is_wide_char(uint32_t cp) {
     return false;
 }
 
-static void scale_and_clamp_glyph(goosy_glyph_t *g, uint32_t cp) {
+static uint8_t *downsample_area_box(const uint8_t *src, int32_t src_w, int32_t src_h, int32_t src_stride,
+                                    int32_t dst_w, int32_t dst_h, size_t bpp, size_t dst_stride) {
+    uint8_t *dst = (uint8_t *)calloc(1, dst_stride * (size_t)dst_h);
+    if (!dst) return NULL;
+
+    double sx_ratio = (double)src_w / (double)dst_w;
+    double sy_ratio = (double)src_h / (double)dst_h;
+
+    for (int32_t dy = 0; dy < dst_h; dy++) {
+        double sy0 = (double)dy * sy_ratio;
+        double sy1 = (double)(dy + 1) * sy_ratio;
+        int32_t iy0 = (int32_t)sy0;
+        int32_t iy1 = (int32_t)sy1;
+        if (sy1 > (double)iy1) iy1++;
+        if (iy0 < 0) iy0 = 0;
+        if (iy1 > src_h) iy1 = src_h;
+
+        uint8_t *dst_row = dst + (size_t)dy * dst_stride;
+
+        for (int32_t dx = 0; dx < dst_w; dx++) {
+            double sx0 = (double)dx * sx_ratio;
+            double sx1 = (double)(dx + 1) * sx_ratio;
+            int32_t ix0 = (int32_t)sx0;
+            int32_t ix1 = (int32_t)sx1;
+            if (sx1 > (double)ix1) ix1++;
+            if (ix0 < 0) ix0 = 0;
+            if (ix1 > src_w) ix1 = src_w;
+
+            if (bpp == 4) {
+                double acc[4] = {0.0, 0.0, 0.0, 0.0};
+                double total_w = 0.0;
+                for (int32_t sy = iy0; sy < iy1; sy++) {
+                    double wy = ((double)(sy + 1) < sy1 ? (double)(sy + 1) : sy1) - ((double)sy > sy0 ? (double)sy : sy0);
+                    if (wy <= 0.0) continue;
+                    const uint8_t *srow = src + (size_t)sy * (size_t)src_stride;
+                    for (int32_t sx = ix0; sx < ix1; sx++) {
+                        double wx = ((double)(sx + 1) < sx1 ? (double)(sx + 1) : sx1) - ((double)sx > sx0 ? (double)sx : sx0);
+                        if (wx <= 0.0) continue;
+                        double w = wx * wy;
+                        acc[0] += srow[sx * 4 + 0] * w;
+                        acc[1] += srow[sx * 4 + 1] * w;
+                        acc[2] += srow[sx * 4 + 2] * w;
+                        acc[3] += srow[sx * 4 + 3] * w;
+                        total_w += w;
+                    }
+                }
+                if (total_w > 0.0) {
+                    for (int k = 0; k < 4; k++) {
+                        int32_t v = (int32_t)(acc[k] / total_w + 0.5);
+                        dst_row[dx * 4 + k] = (uint8_t)(v > 255 ? 255 : (v < 0 ? 0 : v));
+                    }
+                }
+            } else {
+                double acc = 0.0;
+                double total_w = 0.0;
+                for (int32_t sy = iy0; sy < iy1; sy++) {
+                    double wy = ((double)(sy + 1) < sy1 ? (double)(sy + 1) : sy1) - ((double)sy > sy0 ? (double)sy : sy0);
+                    if (wy <= 0.0) continue;
+                    const uint8_t *srow = src + (size_t)sy * (size_t)src_stride;
+                    for (int32_t sx = ix0; sx < ix1; sx++) {
+                        double wx = ((double)(sx + 1) < sx1 ? (double)(sx + 1) : sx1) - ((double)sx > sx0 ? (double)sx : sx0);
+                        if (wx <= 0.0) continue;
+                        double w = wx * wy;
+                        acc += srow[sx] * w;
+                        total_w += w;
+                    }
+                }
+                if (total_w > 0.0) {
+                    int32_t v = (int32_t)(acc / total_w + 0.5);
+                    dst_row[dx] = (uint8_t)(v > 255 ? 255 : (v < 0 ? 0 : v));
+                }
+            }
+        }
+    }
+    return dst;
+}
+
+static void apply_face_size(FT_Face face, int32_t size_pt, int32_t dpi, int32_t target_h) {
+    if (!face) return;
+    if (FT_HAS_FIXED_SIZES(face) && face->num_fixed_sizes > 0) {
+        int best_idx = 0;
+        int best_diff = 999999;
+        for (int s = 0; s < face->num_fixed_sizes; s++) {
+            int diff = abs(face->available_sizes[s].height - target_h);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best_idx = s;
+            }
+        }
+        FT_Select_Size(face, best_idx);
+    } else {
+        FT_Set_Char_Size(face, 0, (FT_F26Dot6)size_pt * 64, (FT_UInt)dpi, (FT_UInt)dpi);
+    }
+}
+
+static void scale_and_clamp_glyph_ex(goosy_glyph_t *g, uint32_t cp, bool is_primary,
+                                       int32_t cell_w, int32_t cell_h, int32_t baseline) {
     if (!g || !g->bitmap || g->width <= 0 || g->height <= 0) return;
 
-    int32_t max_w = is_wide_char(cp) ? (g_cell_w * 2) : g_cell_w;
-    int32_t max_h = g_cell_h;
+    int32_t max_w = is_wide_char(cp) ? (cell_w * 2) : cell_w;
+    int32_t max_h = cell_h;
 
-    // 1. If glyph exceeds the cell bounding box, downscale it smoothly
-    if (g->width > max_w || g->height > max_h) {
+    /* Allow 1px optical sidebearing overhang (width up to max_w + 2) for monospace
+     * glyphs (such as circles ● ○ ◉ ◎, italic f/W, and Braille spinners)
+     * so anti-aliased edges and hinted advances never shrink or blur text on zoom. */
+    int32_t overhang = (cell_w >= 6) ? 1 : 0;
+    int32_t adv_limit = is_primary ? (max_w + overhang) : max_w;
+    bool minor_overhang_ok = (g->advance <= adv_limit && g->width <= max_w + overhang * 2) ||
+                             (cp >= 0x2800 && cp <= 0x28FF && g->width <= max_w + overhang);
+
+    bool need_scale = (g->height > max_h) || (!minor_overhang_ok && g->width > max_w);
+
+    if (need_scale) {
         double sx = (double)g->width / (double)max_w;
         double sy = (double)g->height / (double)max_h;
         double scale = (sx > sy) ? sx : sy;
-        int32_t nw = (int32_t)(g->width / scale);
-        int32_t nh = (int32_t)(g->height / scale);
+        if (scale < 1.0) scale = 1.0;
+        int32_t nw = (int32_t)((double)g->width / scale + 0.5);
+        int32_t nh = (int32_t)((double)g->height / scale + 0.5);
         if (nw < 1) nw = 1;
         if (nh < 1) nh = 1;
         if (nw > max_w) nw = max_w;
@@ -110,60 +224,56 @@ static void scale_and_clamp_glyph(goosy_glyph_t *g, uint32_t cp) {
 
         size_t bpp = g->is_color ? 4U : 1U;
         size_t new_stride = ((size_t)nw * bpp + 3U) & ~3U;
-        uint8_t *new_bm = (uint8_t *)calloc(1, new_stride * (size_t)nh);
+        uint8_t *new_bm = downsample_area_box(g->bitmap, g->width, g->height, g->stride,
+                                              nw, nh, bpp, new_stride);
         if (new_bm) {
-            for (int32_t dy = 0; dy < nh; dy++) {
-                int32_t sy0 = (int32_t)(dy * scale);
-                if (sy0 >= g->height) sy0 = g->height - 1;
-                const uint8_t *src_row = g->bitmap + (size_t)sy0 * (size_t)g->stride;
-                uint8_t *dst_row = new_bm + (size_t)dy * new_stride;
-                for (int32_t dx = 0; dx < nw; dx++) {
-                    int32_t sx0 = (int32_t)(dx * scale);
-                    if (sx0 >= g->width) sx0 = g->width - 1;
-                    if (bpp == 4) {
-                        dst_row[dx * 4 + 0] = src_row[sx0 * 4 + 0];
-                        dst_row[dx * 4 + 1] = src_row[sx0 * 4 + 1];
-                        dst_row[dx * 4 + 2] = src_row[sx0 * 4 + 2];
-                        dst_row[dx * 4 + 3] = src_row[sx0 * 4 + 3];
-                    } else {
-                        dst_row[dx] = src_row[sx0];
-                    }
-                }
-            }
+            int32_t old_w = g->width;
+            int32_t old_h = g->height;
             free(g->bitmap);
             g->bitmap = new_bm;
             g->width = nw;
             g->height = nh;
             g->stride = (int32_t)new_stride;
-            g->bearing_x = (max_w - nw) / 2;
-            g->bearing_y = g_baseline - (max_h - nh) / 2;
-            return;
+            if (!is_primary || g->is_color || old_w > max_w) {
+                g->bearing_x = (max_w - nw) / 2;
+            } else if (old_w > 0) {
+                g->bearing_x = (int32_t)((double)g->bearing_x * ((double)nw / (double)old_w) + 0.5);
+            }
+            if (g->is_color) {
+                g->bearing_y = baseline - (max_h - nh) / 2;
+            } else {
+                g->bearing_y = g->bearing_y - (old_h - nh) / 2;
+            }
         }
+    } else if (!is_primary && !g->is_color && g->advance > 0 && g->advance < max_w &&
+               !(cp >= 0x2800 && cp <= 0x28FF)) {
+        g->bearing_x += (max_w - g->advance) / 2;
     }
 
-    // 2. Clamp bearing_y so top of glyph never bleeds into row above
-    if (g->bearing_y > g_baseline) {
-        g->bearing_y = g_baseline;
+    /* Keep vertical bounds strictly inside [0, max_h] so rows never bleed or clip on zoom */
+    if (g->bearing_y > baseline) {
+        g->bearing_y = baseline;
     }
-    // 3. Clamp bottom so glyph never bleeds into row below
-    if (g->height - g->bearing_y > max_h - g_baseline) {
-        g->bearing_y = g->height - (max_h - g_baseline);
-        if (g->bearing_y > g_baseline) g->bearing_y = g_baseline;
+    if (g->height - g->bearing_y > max_h - baseline) {
+        g->bearing_y = g->height - (max_h - baseline);
+        if (g->bearing_y > baseline) g->bearing_y = baseline;
     }
 
-    // 4. Clamp horizontal bearings so glyph stays strictly within [0, max_w]
-    if (g->bearing_x < 0) {
-        g->bearing_x = 0;
+    /* Allow minor optical horizontal overhang so circular symbols keep symmetry */
+    int32_t horiz_margin = minor_overhang_ok ? overhang : 0;
+    if (g->bearing_x < -horiz_margin) {
+        g->bearing_x = -horiz_margin;
     }
-    if (g->bearing_x + g->width > max_w) {
-        g->bearing_x = max_w - g->width;
-        if (g->bearing_x < 0) g->bearing_x = 0;
+    if (g->bearing_x + g->width > max_w + horiz_margin) {
+        g->bearing_x = (max_w + horiz_margin) - g->width;
+        if (g->bearing_x < -horiz_margin) g->bearing_x = -horiz_margin;
     }
 }
 
-static FT_Face find_fallback_face(uint32_t codepoint) {
+static FT_Face find_fallback_face(uint32_t codepoint, int32_t *out_fb_idx) {
     for (int32_t i = 0; i < g_fallback_count; i++) {
         if (g_fallback_faces[i] && FT_Get_Char_Index(g_fallback_faces[i], codepoint) != 0) {
+            if (out_fb_idx) *out_fb_idx = i;
             return g_fallback_faces[i];
         }
     }
@@ -178,6 +288,8 @@ static FT_Face find_fallback_face(uint32_t codepoint) {
     FcCharSetAddChar(cs, codepoint);
     FcPatternAddCharSet(pat, FC_CHARSET, cs);
     FcCharSetDestroy(cs);
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)g_family);
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"monospace");
     FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
@@ -191,21 +303,13 @@ static FT_Face find_fallback_face(uint32_t codepoint) {
     FT_Face face = NULL;
     if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file) {
         if (FT_New_Face(g_ft, (const char *)file, 0, &face) == 0) {
-            if (FT_HAS_FIXED_SIZES(face) && face->num_fixed_sizes > 0) {
-                int best_idx = 0;
-                int best_diff = 999999;
-                for (int s = 0; s < face->num_fixed_sizes; s++) {
-                    int diff = abs(face->available_sizes[s].height - g_cell_h);
-                    if (diff < best_diff) {
-                        best_diff = diff;
-                        best_idx = s;
-                    }
-                }
-                FT_Select_Size(face, best_idx);
-            } else {
-                FT_Set_Char_Size(face, 0, (FT_F26Dot6)g_size_pt * 64, (FT_UInt)g_dpi, (FT_UInt)g_dpi);
-            }
-            g_fallback_faces[g_fallback_count++] = face;
+            apply_face_size(face, g_size_pt, g_dpi, g_cell_h);
+            int32_t idx = g_fallback_count++;
+            g_fallback_faces[idx] = face;
+            g_fallback_pt[idx] = g_size_pt;
+            g_fallback_dpi[idx] = g_dpi;
+            g_fallback_h[idx] = g_cell_h;
+            if (out_fb_idx) *out_fb_idx = idx;
         }
     }
     FcPatternDestroy(match);
@@ -243,39 +347,40 @@ static FT_Face load_fc_face(const char *family, int weight, int slant, int size_
     FT_Face face = NULL;
     if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file) {
         if (FT_New_Face(g_ft, (const char *)file, 0, &face) == 0) {
-            if (FT_HAS_FIXED_SIZES(face) && face->num_fixed_sizes > 0) {
-                int best_idx = 0;
-                int best_diff = 999999;
-                for (int s = 0; s < face->num_fixed_sizes; s++) {
-                    int diff = abs(face->available_sizes[s].height - g_cell_h);
-                    if (diff < best_diff) {
-                        best_diff = diff;
-                        best_idx = s;
-                    }
-                }
-                FT_Select_Size(face, best_idx);
-            } else {
-                FT_Set_Char_Size(face, 0, (FT_F26Dot6)size_pt * 64, (FT_UInt)dpi, (FT_UInt)dpi);
-            }
+            apply_face_size(face, size_pt, dpi, g_cell_h);
         }
     }
     FcPatternDestroy(match);
     return face;
 }
 
-static void update_metrics(void) {
-    if (!g_face_reg) return;
-    FT_Load_Char(g_face_reg, 'M', FT_LOAD_DEFAULT);
-    int32_t adv = (int32_t)(g_face_reg->glyph->advance.x >> 6);
-    int32_t asc = (int32_t)(g_face_reg->size->metrics.ascender >> 6);
-    int32_t desc = (int32_t)(-g_face_reg->size->metrics.descender >> 6);
-    int32_t h = (int32_t)(g_face_reg->size->metrics.height >> 6);
+static void compute_face_metrics(FT_Face face, int32_t line_space,
+                                 int32_t *out_w, int32_t *out_h, int32_t *out_bl) {
+    if (!face) return;
+    FT_Load_Char(face, 'M', FT_LOAD_DEFAULT);
+    int32_t lin_adv = (face->glyph->linearHoriAdvance > 0)
+        ? (int32_t)((face->glyph->linearHoriAdvance + 32768L) >> 16)
+        : 0;
+    int32_t hint_adv = (int32_t)((face->glyph->advance.x + 32) >> 6);
+    int32_t adv = (lin_adv > 0) ? lin_adv : hint_adv;
+    int32_t asc = (int32_t)((face->size->metrics.ascender + 32) >> 6);
+    int32_t desc = (int32_t)((-face->size->metrics.descender + 32) >> 6);
+    int32_t h = (int32_t)((face->size->metrics.height + 32) >> 6);
     if (h < asc + desc) h = asc + desc;
-    g_cell_w = adv > 0 ? adv : 8;
-    g_cell_h = h + g_line_space;
-    int32_t extra = g_cell_h - (asc + desc);
+    int32_t cw = adv > 0 ? adv : 8;
+    int32_t ch = h + line_space;
+    int32_t extra = ch - (asc + desc);
     int32_t top_pad = extra > 0 ? (extra / 2) : 0;
-    g_baseline = asc + top_pad;
+    *out_w  = cw;
+    *out_h  = ch;
+    *out_bl = asc + top_pad;
+}
+
+static void update_metrics(void) {
+    compute_face_metrics(g_face_reg, g_line_space, &g_cell_w, &g_cell_h, &g_baseline);
+    if (g_face_ui) {
+        compute_face_metrics(g_face_ui, 0, &g_ui_cell_w, &g_ui_cell_h, &g_ui_baseline);
+    }
 }
 
 int32_t goosy_font_init(goosy_const_bytes_t family, int32_t size_pt, int32_t dpi, int32_t line_spacing_px) {
@@ -296,42 +401,63 @@ int32_t goosy_font_init(goosy_const_bytes_t family, int32_t size_pt, int32_t dpi
     }
     if (!g_face_reg) return -1;
 
+    g_face_ui    = load_fc_face(g_family, FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, 10, g_dpi);
+    if (!g_face_ui) {
+        g_face_ui = load_fc_face("monospace", FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, 10, g_dpi);
+    }
+    update_metrics();
+
     g_face_bold  = load_fc_face(g_family, FC_WEIGHT_BOLD, FC_SLANT_ROMAN, g_size_pt, g_dpi);
     g_face_ital  = load_fc_face(g_family, FC_WEIGHT_REGULAR, FC_SLANT_ITALIC, g_size_pt, g_dpi);
     g_face_emoji = load_fc_face("emoji", FC_WEIGHT_REGULAR, FC_SLANT_ROMAN, g_size_pt, g_dpi);
     g_hb_reg     = hb_ft_font_create_referenced(g_face_reg);
+    g_font_gen++;
 
-    update_metrics();
     return 0;
 }
 
 int32_t goosy_font_resize(int32_t size_pt, int32_t dpi) {
     if (!g_face_reg) return -1;
     if (size_pt < 6 || size_pt > 72 || dpi < 72 || dpi > 384) return -1;
+    bool dpi_changed = (g_dpi != dpi);
     g_size_pt = size_pt;
     g_dpi     = dpi;
-    FT_Set_Char_Size(g_face_reg, 0, (FT_F26Dot6)g_size_pt * 64, (FT_UInt)g_dpi, (FT_UInt)g_dpi);
-    if (g_face_bold) FT_Set_Char_Size(g_face_bold, 0, (FT_F26Dot6)g_size_pt * 64, (FT_UInt)g_dpi, (FT_UInt)g_dpi);
-    if (g_face_ital) FT_Set_Char_Size(g_face_ital, 0, (FT_F26Dot6)g_size_pt * 64, (FT_UInt)g_dpi, (FT_UInt)g_dpi);
+    apply_face_size(g_face_reg, g_size_pt, g_dpi, g_cell_h);
+    if (dpi_changed && g_face_ui) {
+        apply_face_size(g_face_ui, 10, g_dpi, g_ui_cell_h);
+    }
+    update_metrics();
+    apply_face_size(g_face_bold, g_size_pt, g_dpi, g_cell_h);
+    apply_face_size(g_face_ital, g_size_pt, g_dpi, g_cell_h);
+    apply_face_size(g_face_emoji, g_size_pt, g_dpi, g_cell_h);
     for (int32_t i = 0; i < g_fallback_count; i++) {
-        if (g_fallback_faces[i] && !(FT_HAS_FIXED_SIZES(g_fallback_faces[i]) && g_fallback_faces[i]->num_fixed_sizes > 0)) {
-            FT_Set_Char_Size(g_fallback_faces[i], 0, (FT_F26Dot6)g_size_pt * 64, (FT_UInt)g_dpi, (FT_UInt)g_dpi);
+        if (g_fallback_faces[i]) {
+            apply_face_size(g_fallback_faces[i], g_size_pt, g_dpi, g_cell_h);
+            g_fallback_pt[i] = g_size_pt;
+            g_fallback_dpi[i] = g_dpi;
+            g_fallback_h[i] = g_cell_h;
         }
     }
     if (g_hb_reg) hb_ft_font_changed(g_hb_reg);
     clear_glyph_cache();
-    update_metrics();
+    g_font_gen++;
     return 0;
 }
 
-int32_t goosy_font_cell_width(void)  { return g_cell_w; }
-int32_t goosy_font_cell_height(void) { return g_cell_h; }
-int32_t goosy_font_baseline(void)    { return g_baseline; }
+int32_t goosy_font_cell_width(void)     { return g_cell_w; }
+int32_t goosy_font_cell_height(void)    { return g_cell_h; }
+int32_t goosy_font_baseline(void)       { return g_baseline; }
+int32_t goosy_font_ui_cell_width(void)  { return g_face_ui ? g_ui_cell_w : g_cell_w; }
+int32_t goosy_font_ui_cell_height(void) { return g_face_ui ? g_ui_cell_h : g_cell_h; }
+int32_t goosy_font_ui_baseline(void)    { return g_face_ui ? g_ui_baseline : g_baseline; }
+uint32_t goosy_font_generation(void)    { return g_font_gen; }
 
 const goosy_glyph_t *goosy_font_get_glyph(uint32_t codepoint, uint8_t style_flags) {
-    uint8_t style = style_flags & 0x03U;
-    if (codepoint < 128 && g_ascii_cache[codepoint][style]) {
-        return g_ascii_cache[codepoint][style];
+    uint8_t style = style_flags & 0x83U;
+    bool is_ui = (style & 0x80U) != 0;
+    uint8_t text_style = style & 0x03U;
+    if (!is_ui && codepoint < 128 && g_ascii_cache[codepoint][text_style]) {
+        return g_ascii_cache[codepoint][text_style];
     }
 
     uint64_t key = ((uint64_t)codepoint << 8) | (uint64_t)style;
@@ -340,8 +466,8 @@ const goosy_glyph_t *goosy_font_get_glyph(uint32_t codepoint, uint8_t style_flag
     for (uint32_t probe = 0; probe < 16; probe++) {
         uint32_t slot = (idx + probe) & (GLYPH_CACHE_CAP - 1);
         if (g_cache[slot].used && g_cache[slot].key == key) {
-            if (codepoint < 128) {
-                g_ascii_cache[codepoint][style] = &g_cache[slot].glyph;
+            if (!is_ui && codepoint < 128) {
+                g_ascii_cache[codepoint][text_style] = &g_cache[slot].glyph;
             }
             return &g_cache[slot].glyph;
         }
@@ -354,9 +480,9 @@ const goosy_glyph_t *goosy_font_get_glyph(uint32_t codepoint, uint8_t style_flag
     /* Evict target slot if occupied */
     if (g_cache[idx].used) {
         uint32_t old_cp = (uint32_t)(g_cache[idx].key >> 8);
-        uint8_t old_st = (uint8_t)(g_cache[idx].key & 0x03);
-        if (old_cp < 128) {
-            g_ascii_cache[old_cp][old_st] = NULL;
+        uint8_t old_st = (uint8_t)(g_cache[idx].key & 0x83);
+        if ((old_st & 0x80U) == 0 && old_cp < 128) {
+            g_ascii_cache[old_cp][old_st & 0x03U] = NULL;
         }
         if (g_cache[idx].glyph.bitmap) {
             free(g_cache[idx].glyph.bitmap);
@@ -364,17 +490,24 @@ const goosy_glyph_t *goosy_font_get_glyph(uint32_t codepoint, uint8_t style_flag
         }
     }
 
-    FT_Face face = g_face_reg;
-    if ((style_flags & 1) && g_face_bold)      face = g_face_bold;
-    else if ((style_flags & 2) && g_face_ital) face = g_face_ital;
+    int32_t target_pt = is_ui ? 10 : g_size_pt;
+    int32_t target_cw = (is_ui && g_face_ui) ? g_ui_cell_w : g_cell_w;
+    int32_t target_ch = (is_ui && g_face_ui) ? g_ui_cell_h : g_cell_h;
+    int32_t target_bl = (is_ui && g_face_ui) ? g_ui_baseline : g_baseline;
 
+    FT_Face primary_face = is_ui ? (g_face_ui ? g_face_ui : g_face_reg) : g_face_reg;
+    if (!is_ui) {
+        if ((text_style & 1) && g_face_bold)      primary_face = g_face_bold;
+        else if ((text_style & 2) && g_face_ital) primary_face = g_face_ital;
+    }
+
+    FT_Face face = primary_face;
     FT_UInt gid = 0;
     FT_Int32 load_flags = FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL;
+    int32_t fb_idx = -1;
 
-    bool is_emoji_range = (codepoint >= 0x1F000 && codepoint <= 0x1FAFF) ||
-                          (codepoint >= 0x2600  && codepoint <= 0x27BF)  ||
-                          (codepoint >= 0xFE00  && codepoint <= 0xFE0F);
-    if (is_emoji_range && g_face_emoji) {
+    bool prefer_emoji = (codepoint >= 0x1F000 && codepoint <= 0x1FAFF);
+    if (prefer_emoji && g_face_emoji) {
         FT_UInt egid = FT_Get_Char_Index(g_face_emoji, codepoint);
         if (egid != 0) {
             face = g_face_emoji;
@@ -386,16 +519,8 @@ const goosy_glyph_t *goosy_font_get_glyph(uint32_t codepoint, uint8_t style_flag
     if (gid == 0) {
         gid = FT_Get_Char_Index(face, codepoint);
     }
-    if (gid == 0 && g_face_emoji) {
-        FT_UInt egid = FT_Get_Char_Index(g_face_emoji, codepoint);
-        if (egid != 0) {
-            face = g_face_emoji;
-            gid  = egid;
-            load_flags = FT_LOAD_RENDER | FT_LOAD_COLOR;
-        }
-    }
     if (gid == 0) {
-        FT_Face fb = find_fallback_face(codepoint);
+        FT_Face fb = find_fallback_face(codepoint, &fb_idx);
         if (fb) {
             FT_UInt fbgid = FT_Get_Char_Index(fb, codepoint);
             if (fbgid != 0) {
@@ -404,6 +529,24 @@ const goosy_glyph_t *goosy_font_get_glyph(uint32_t codepoint, uint8_t style_flag
                 load_flags = FT_LOAD_RENDER | (FT_HAS_COLOR(fb) ? FT_LOAD_COLOR : FT_LOAD_TARGET_NORMAL);
             }
         }
+    }
+    if (gid == 0 && g_face_emoji) {
+        FT_UInt egid = FT_Get_Char_Index(g_face_emoji, codepoint);
+        if (egid != 0) {
+            face = g_face_emoji;
+            gid  = egid;
+            load_flags = FT_LOAD_RENDER | FT_LOAD_COLOR;
+        }
+    }
+
+    if (face == g_face_emoji) {
+        apply_face_size(g_face_emoji, target_pt, g_dpi, target_ch);
+    } else if (fb_idx >= 0 && fb_idx < g_fallback_count &&
+               (g_fallback_pt[fb_idx] != target_pt || g_fallback_dpi[fb_idx] != g_dpi || g_fallback_h[fb_idx] != target_ch)) {
+        apply_face_size(face, target_pt, g_dpi, target_ch);
+        g_fallback_pt[fb_idx] = target_pt;
+        g_fallback_dpi[fb_idx] = g_dpi;
+        g_fallback_h[fb_idx] = target_ch;
     }
 
     if (FT_HAS_COLOR(face)) {
@@ -424,7 +567,7 @@ const goosy_glyph_t *goosy_font_get_glyph(uint32_t codepoint, uint8_t style_flag
     g->height    = (int32_t)slot->bitmap.rows;
     g->bearing_x = (int32_t)slot->bitmap_left;
     g->bearing_y = (int32_t)slot->bitmap_top;
-    g->advance   = (int32_t)(slot->advance.x >> 6);
+    g->advance   = (int32_t)((slot->advance.x + 32) >> 6);
     g->is_color  = (slot->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) ? 1 : 0;
 
     if (g->width > 0 && g->height > 0 && slot->bitmap.buffer) {
@@ -440,10 +583,11 @@ const goosy_glyph_t *goosy_font_get_glyph(uint32_t codepoint, uint8_t style_flag
                 memcpy(g->bitmap + (size_t)row * rowstride, src, (size_t)g->width * bpp);
             }
         }
-        scale_and_clamp_glyph(g, codepoint);
+        bool is_primary = (face == primary_face || face == g_face_reg || face == g_face_bold || face == g_face_ital);
+        scale_and_clamp_glyph_ex(g, codepoint, is_primary, target_cw, target_ch, target_bl);
     }
-    if (codepoint < 128) {
-        g_ascii_cache[codepoint][style] = g;
+    if (!is_ui && codepoint < 128) {
+        g_ascii_cache[codepoint][text_style] = g;
     }
     return g;
 }
@@ -493,6 +637,8 @@ const goosy_glyph_t *goosy_font_shape_ligature(const uint32_t *cps, int32_t len,
                         memcpy(s_lig_bmp + (size_t)r * rowstride, src, (size_t)s_lig.width);
                     }
                 }
+                scale_and_clamp_glyph_ex(&s_lig, cps[0], true, g_cell_w, g_cell_h, g_baseline);
+                s_lig_bmp = s_lig.bitmap;
             }
             return &s_lig;
         }
@@ -515,9 +661,13 @@ void goosy_font_close(void) {
             FT_Done_Face(g_fallback_faces[i]);
             g_fallback_faces[i] = NULL;
         }
+        g_fallback_pt[i] = 0;
+        g_fallback_dpi[i] = 0;
+        g_fallback_h[i] = 0;
     }
     g_fallback_count = 0;
     if (g_hb_reg)     { hb_font_destroy(g_hb_reg); g_hb_reg = NULL; }
+    if (g_face_ui)    { FT_Done_Face(g_face_ui); g_face_ui = NULL; }
     if (g_face_emoji) { FT_Done_Face(g_face_emoji); g_face_emoji = NULL; }
     if (g_face_ital)  { FT_Done_Face(g_face_ital); g_face_ital = NULL; }
     if (g_face_bold)  { FT_Done_Face(g_face_bold); g_face_bold = NULL; }

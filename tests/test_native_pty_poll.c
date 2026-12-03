@@ -8,9 +8,36 @@
 #include "goosy_native.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <unistd.h>
+
+static char   g_aux_buf[512];
+static size_t g_aux_len = 0;
+static int    g_aux_eof = 0;
+
+static void test_aux_handler(int32_t fd, uint32_t events) {
+    (void)events;
+    for (;;) {
+        ssize_t n = read(fd, g_aux_buf + g_aux_len, sizeof(g_aux_buf) - 1 - g_aux_len);
+        if (n > 0) {
+            g_aux_len += (size_t)n;
+        } else if (n == 0) {
+            g_aux_eof = 1;
+            goosy_poll_unwatch_fd(fd);
+            break;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            g_aux_eof = 1;
+            goosy_poll_unwatch_fd(fd);
+            break;
+        }
+    }
+}
 
 static goosy_const_bytes_t cstr(const char *s) {
     goosy_const_bytes_t b = { (const uint8_t *)s, (int64_t)strlen(s) };
@@ -21,9 +48,17 @@ int main(void) {
     printf("[test_native] 1. Testing URL scheme validation (security)...\n");
     assert(goosy_validate_url(cstr("https://aardappel.github.io/goose/")) == 1);
     assert(goosy_validate_url(cstr("http://example.com/test")) == 1);
+    assert(goosy_validate_url(cstr("file:///home/pc/docs/plan.md#L10-L20")) == 1);
+    assert(goosy_validate_url(cstr("HTTPS://EXAMPLE.COM/UPPER")) == 1);
     assert(goosy_validate_url(cstr("javascript:alert(1)")) == 0);
     assert(goosy_validate_url(cstr("https://evil.com/a;rm -rf /")) == 0);
     assert(goosy_validate_url(cstr("short")) == 0);
+
+    char long_url[2600];
+    memcpy(long_url, "https://example.com/?q=", 23);
+    memset(long_url + 23, 'x', 2500);
+    long_url[2523] = '\0';
+    assert(goosy_validate_url(cstr(long_url)) == 1);
 
     printf("[test_native] 2. Testing invalid PTY dimension rejection...\n");
     assert(goosy_pty_spawn(cstr("/bin/sh"), cstr("xterm-256color"), 0, 24, 0, 0) < 0);
@@ -85,6 +120,36 @@ int main(void) {
     for (int i = 0; i < 20 && goosy_pty_check_child() == 0; i++) usleep(5000);
     assert(goosy_pty_check_child() == 1);
     assert(goosy_pty_exit_code() == 0);
+
+    printf("[test_native] 6. Testing non-blocking epoll aux fd watch (async clipboard pipe)...\n");
+    int clip_pipe[2];
+    assert(pipe2(clip_pipe, O_CLOEXEC | O_NONBLOCK) == 0);
+    g_aux_len = 0;
+    g_aux_eof = 0;
+    goosy_poll_set_aux_handler(test_aux_handler);
+    assert(goosy_poll_watch_fd(clip_pipe[0], EPOLLIN | EPOLLRDHUP | EPOLLHUP) == 0);
+
+    /* Unwritten pipe must NOT block event loop: returns TIMEOUT promptly */
+    int64_t t0 = goosy_time_monotonic_ns();
+    int32_t m0 = goosy_poll_wait(10);
+    int64_t dt_ms = (goosy_time_monotonic_ns() - t0) / 1000000LL;
+    assert(m0 == GOOSY_POLL_TIMEOUT || (m0 & GOOSY_POLL_AUX) == 0);
+    assert(dt_ms < 100);
+
+    /* Writing URL & closing triggers immediate GOOSY_POLL_AUX wakeup */
+    const char *url = "https://example.com/freebuff?ok=1";
+    assert(write(clip_pipe[1], url, strlen(url)) == (ssize_t)strlen(url));
+    close(clip_pipe[1]);
+
+    for (int iter = 0; iter < 10 && !g_aux_eof; iter++) {
+        int32_t m1 = goosy_poll_wait(100);
+        assert(m1 != GOOSY_POLL_ERR);
+    }
+    assert(g_aux_eof == 1);
+    g_aux_buf[g_aux_len] = '\0';
+    assert(strcmp(g_aux_buf, url) == 0);
+    close(clip_pipe[0]);
+    goosy_poll_set_aux_handler(NULL);
 
     goosy_poll_close();
     goosy_pty_close();

@@ -34,6 +34,34 @@ fn px_to_cell(px: i32, py: i32, scale: i32, pad_px: i32, cell_w: i32, cell_h: i3
     return c, r;
 }
 
+fn update_drag_endpoint(scr: screen::Screen&, px: i32, py: i32, sc: i32, pad_px: i32, title_h: i32, override_row: i32) {
+    let c, pr = px_to_cell(px, py, sc, pad_px, ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+    let r = if override_row >= 0 && override_row < scr.rows { override_row } else { pr };
+    let abs_r = screen::visible_row_to_abs(scr, r);
+    if scr.sel_mode == screen::SEL_LINE {
+        scr.sel_y1 = abs_r;
+    } else if scr.sel_mode == screen::SEL_WORD {
+        let cur = screen::visible_cell(scr, c, r);
+        let sep = screen::is_word_sep(cur.cp, false);
+        let pane_l, pane_r = screen::detect_pane_bounds(scr, scr.sel_y0, abs_r, scr.sel_x0, c);
+        var c_word = c;
+        if abs_r < scr.sel_y0 || (abs_r == scr.sel_y0 && c < scr.sel_x0) {
+            while c_word > pane_l && screen::is_word_sep(screen::visible_cell(scr, c_word - 1, r).cp, false) == sep {
+                c_word -= 1;
+            }
+            scr.sel_x1 = c_word; scr.sel_y1 = abs_r;
+        } else {
+            while c_word < pane_r && screen::is_word_sep(screen::visible_cell(scr, c_word + 1, r).cp, false) == sep {
+                c_word += 1;
+            }
+            scr.sel_x1 = c_word; scr.sel_y1 = abs_r;
+        }
+    } else {
+        scr.sel_x1 = c; scr.sel_y1 = abs_r;
+    }
+    screen::mark_all_dirty(scr);
+}
+
 fn hit_test_title_bar(px: i32, py: i32, win_w: i32, title_h: i32, scale: i32) -> i32 {
     let y = py * scale;
     if y < 0 || y >= title_h { return renderer::BTN_NONE; }
@@ -98,11 +126,12 @@ fn adjust_font(scr: screen::Screen&, cfg: config::Config&, font_size: i32&, base
     if ffi::font_resize(font_size, 96 * sc) == 0 {
         let is_csd = cfg.title_bar && (ffi::wl_is_csd() != 0);
         let title_h = if is_csd { cfg.title_bar_height * sc } else { 0 };
+        let cw = ffi::font_cell_width();
+        let ch = ffi::font_cell_height();
         let nc, nr = calc_grid(ffi::wl_width(), ffi::wl_height(), sc,
-                               cfg.padding, ffi::font_cell_width(), ffi::font_cell_height(), title_h);
+                               cfg.padding, cw, ch, title_h);
         screen::resize(scr, nc, nr);
-        let content_h = ffi::wl_height() * sc - title_h;
-        ffi::pty_resize(nc, nr, ffi::wl_width() * sc, if content_h > 0 { content_h } else { 0 });
+        ffi::pty_resize(nc, nr, nc * cw, nr * ch);
         screen::mark_all_dirty(scr);
     }
 }
@@ -172,22 +201,27 @@ fn main() {
 
     var pty_buf: u8[262144] = [0; 262144];
     var key_utf8: u8[16]    = [0; 16];
-    var clip_buf: u8[65536] = [0; 65536];
+    var clip_buf: u8[262144] = [0; 262144];
     var key_out: u8[>..]    = [];
     var paste_out: u8[>..]  = [];
     var sel_out: u8[>..]    = [];
     var mouse_out: u8[>..]  = [];
     var uni_out: u8[>..]    = [];
 
-    var running       = true;
-    var focused       = true;
-    var drag_left     = false;
-    var drag_right    = false;
-    var right_force_c = false;
-    var ptr_x: i32    = 0;
-    var ptr_y: i32    = 0;
+    var running              = true;
+    var focused              = true;
+    var cur_scale: i32       = 1;
+    var drag_left            = false;
+    var drag_right           = false;
+    var right_force_c        = false;
+    var ptr_x: i32           = 0;
+    var ptr_y: i32           = 0;
+    var drag_start_y: i32    = 0;
+    var autoscroll_active    = false;
+    var last_autoscroll_ns: i64 = 0;
 
     var mouse_tracking_press = false;
+    var ctrl_link_press      = false;
     var mouse_press_c: i32   = 0;
     var mouse_press_r: i32   = 0;
 
@@ -217,28 +251,59 @@ fn main() {
         let sc_cur = ffi::wl_scale();
         let is_csd_cur = cfg.title_bar && (ffi::wl_is_csd() != 0);
         let title_h_cur = if is_csd_cur { cfg.title_bar_height * sc_cur } else { 0 };
+        let cell_h_cur = ffi::font_cell_height();
         let pad_px_cur = cfg.padding * sc_cur;
+        let content_top_cur = title_h_cur + pad_px_cur;
+        let content_bot_cur = content_top_cur + scr.rows * cell_h_cur;
         let win_h_cur = ffi::wl_height() * sc_cur;
-        let is_autoscroll = drag_left && !scr.alt_screen && scr.sb_count > 0 &&
-                           (ptr_y * sc_cur < title_h_cur + pad_px_cur || ptr_y * sc_cur > win_h_cur - pad_px_cur);
-        let poll_timeout: i32 = if is_autoscroll { 35 } else { -1 };
+
+        var scroll_step: i32 = 0;
+        var scroll_interval_ms: i32 = -1;
+        if drag_left && !scr.alt_screen && scr.sb_count > 0 {
+            let sd, si = screen::calc_autoscroll(ptr_y * sc_cur, content_top_cur, content_bot_cur,
+                                                 win_h_cur, cell_h_cur, sc_cur, drag_start_y * sc_cur, autoscroll_active);
+            scroll_step = sd;
+            scroll_interval_ms = si;
+        } else {
+            autoscroll_active = false;
+        }
+
+        var poll_timeout: i32 = -1;
+        if scroll_step != 0 && scroll_interval_ms > 0 {
+            let now_ns = ffi::time_monotonic_ns();
+            let interval_ns = (scroll_interval_ms as i64) * 1000000;
+            let elapsed_ns = now_ns - last_autoscroll_ns;
+            if !autoscroll_active || elapsed_ns >= interval_ns {
+                poll_timeout = 1;
+            } else {
+                let rem_ms = ((interval_ns - elapsed_ns + 999999) / 1000000) as i32;
+                poll_timeout = if rem_ms < 1 { 1 } else { rem_ms };
+            }
+        }
+        let clip_to = ffi::wl_clipboard_next_timeout_ms();
+        if clip_to > 0 && (poll_timeout < 0 || clip_to < poll_timeout) {
+            poll_timeout = clip_to;
+        }
 
         let ready = ffi::poll_wait(poll_timeout);
         if ready == ffi::POLL_ERR { break; }
 
-        if ready == ffi::POLL_TIMEOUT && is_autoscroll {
-            let c, r = px_to_cell(ptr_x, ptr_y, sc_cur, cfg.padding,
-                                  ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h_cur);
-            if ptr_y * sc_cur < title_h_cur + pad_px_cur {
-                screen::scroll_viewport(scr, 1);
-                scr.sel_x1 = c;
-                scr.sel_y1 = screen::visible_row_to_abs(scr, 0);
-            } else if ptr_y * sc_cur > win_h_cur - pad_px_cur {
-                screen::scroll_viewport(scr, -1);
-                scr.sel_x1 = c;
-                scr.sel_y1 = screen::visible_row_to_abs(scr, scr.rows - 1);
+        if drag_left && !scr.alt_screen && scr.sb_count > 0 {
+            let sd, si = screen::calc_autoscroll(ptr_y * sc_cur, content_top_cur, content_bot_cur,
+                                                 win_h_cur, cell_h_cur, sc_cur, drag_start_y * sc_cur, autoscroll_active);
+            if sd != 0 && si > 0 {
+                let now_ns = ffi::time_monotonic_ns();
+                let interval_ns = (si as i64) * 1000000;
+                if !autoscroll_active || (now_ns - last_autoscroll_ns) >= interval_ns {
+                    autoscroll_active = true;
+                    last_autoscroll_ns = now_ns;
+                    screen::scroll_viewport(scr, sd);
+                    let edge_row = if sd > 0 { 0 } else { scr.rows - 1 };
+                    update_drag_endpoint(scr, ptr_x, ptr_y, sc_cur, cfg.padding, title_h_cur, edge_row);
+                }
+            } else {
+                autoscroll_active = false;
             }
-            screen::mark_all_dirty(scr);
         }
 
         if (ready & ffi::POLL_WAYLAND) != 0 {
@@ -247,6 +312,7 @@ fn main() {
         if (ready & ffi::POLL_TIMER) != 0 {
             ffi::wl_handle_timer_repeat();
         }
+        ffi::wl_clipboard_service();
 
         loop {
             let ev = ffi::wl_poll_event();
@@ -259,14 +325,19 @@ fn main() {
                 let w = ffi::wl_ev_a();
                 let h = ffi::wl_ev_b();
                 let sc = ffi::wl_ev_c();
+                if sc != cur_scale && sc > 0 {
+                    cur_scale = sc;
+                    let _ = ffi::font_resize(font_size, 96 * sc);
+                }
                 ffi::renderer_resize(w, h, sc);
                 let is_csd = cfg.title_bar && (ffi::wl_is_csd() != 0);
                 let title_h = if is_csd { cfg.title_bar_height * sc } else { 0 };
-                let nc, nr = calc_grid(w, h, sc, cfg.padding, ffi::font_cell_width(), ffi::font_cell_height(), title_h);
+                let cw = ffi::font_cell_width();
+                let ch = ffi::font_cell_height();
+                let nc, nr = calc_grid(w, h, sc, cfg.padding, cw, ch, title_h);
                 if nc != scr.cols || nr != scr.rows {
                     screen::resize(scr, nc, nr);
-                    let content_h = h * sc - title_h;
-                    ffi::pty_resize(nc, nr, w * sc, if content_h > 0 { content_h } else { 0 });
+                    ffi::pty_resize(nc, nr, nc * cw, nr * ch);
                     if cfg.remember_window_size && ffi::wl_is_maximized() == 0 && ffi::wl_is_fullscreen() == 0 {
                         ffi::state_save_geometry(nc, nr);
                     }
@@ -278,6 +349,8 @@ fn main() {
                 if !focused {
                     drag_left = false;
                     drag_right = false;
+                    autoscroll_active = false;
+                    ctrl_link_press = false;
                 }
                 scr.title_dirty = true;
                 screen::mark_row_dirty(scr, scr.cy);
@@ -420,47 +493,31 @@ fn main() {
                 let resize_edge = if is_resizable { hit_test_resize(ptr_x, ptr_y, win_logical_w, win_logical_h, resize_margin) } else { RESIZE_NONE };
 
                 if drag_left {
-                    let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
-                    let abs_r = screen::visible_row_to_abs(scr, r);
-                    if scr.sel_mode == screen::SEL_LINE {
-                        scr.sel_x0 = 0; scr.sel_x1 = scr.cols - 1;
-                        scr.sel_y1 = abs_r;
-                    } else if scr.sel_mode == screen::SEL_WORD {
-                        let cur = screen::visible_cell(scr, c, r);
-                        let sep = screen::is_word_sep(cur.cp, false);
-                        var c_word = c;
-                        if abs_r < scr.sel_y0 || (abs_r == scr.sel_y0 && c < scr.sel_x0) {
-                            while c_word > 0 && screen::is_word_sep(screen::visible_cell(scr, c_word - 1, r).cp, false) == sep {
-                                c_word -= 1;
-                            }
-                            scr.sel_x1 = c_word; scr.sel_y1 = abs_r;
-                        } else {
-                            while c_word < scr.cols - 1 && screen::is_word_sep(screen::visible_cell(scr, c_word + 1, r).cp, false) == sep {
-                                c_word += 1;
-                            }
-                            scr.sel_x1 = c_word; scr.sel_y1 = abs_r;
-                        }
-                    } else {
-                        scr.sel_x1 = c; scr.sel_y1 = abs_r;
-                    }
+                    update_drag_endpoint(scr, ptr_x, ptr_y, sc, cfg.padding, title_h, -1);
 
-                    // Auto-scroll when dragging near or beyond the top / bottom edge
+                    // Auto-scroll when dragging into/beyond the upper or lower edge zones
                     let pad_px = cfg.padding * sc;
-                    let win_h = ffi::wl_height() * sc;
+                    let ch_px = ffi::font_cell_height();
                     let content_top = title_h + pad_px;
-                    let content_bottom = win_h - pad_px;
+                    let content_bot = content_top + scr.rows * ch_px;
+                    let win_h = ffi::wl_height() * sc;
                     if !scr.alt_screen && scr.sb_count > 0 {
-                        if ptr_y * sc < content_top {
-                            screen::scroll_viewport(scr, 1);
-                            scr.sel_y1 = screen::visible_row_to_abs(scr, 0);
-                        } else if ptr_y * sc > content_bottom {
-                            screen::scroll_viewport(scr, -1);
-                            scr.sel_y1 = screen::visible_row_to_abs(scr, scr.rows - 1);
+                        let sd, si = screen::calc_autoscroll(ptr_y * sc, content_top, content_bot,
+                                                             win_h, ch_px, sc, drag_start_y * sc, autoscroll_active);
+                        if sd != 0 && si > 0 {
+                            let now_ns = ffi::time_monotonic_ns();
+                            let interval_ns = (si as i64) * 1000000;
+                            if !autoscroll_active || (now_ns - last_autoscroll_ns) >= interval_ns {
+                                autoscroll_active = true;
+                                last_autoscroll_ns = now_ns;
+                                screen::scroll_viewport(scr, sd);
+                                let edge_row = if sd > 0 { 0 } else { scr.rows - 1 };
+                                update_drag_endpoint(scr, ptr_x, ptr_y, sc, cfg.padding, title_h, edge_row);
+                            }
+                        } else {
+                            autoscroll_active = false;
                         }
                     }
-
-                    screen::mark_all_dirty(scr);
                 } else if mouse_tracking_press {
                     let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
                                           ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
@@ -470,8 +527,11 @@ fn main() {
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                         mouse_tracking_press = false;
                         drag_left = true;
+                        drag_start_y = ptr_y;
+                        autoscroll_active = false;
                         scr.sel_active = true;
-                        scr.sel_mode = screen::SEL_CHAR;
+                        let drag_ctrl = (ffi::wl_ev_c() & ffi::MOD_CTRL) != 0;
+                        scr.sel_mode = if drag_ctrl { screen::SEL_BLOCK } else { screen::SEL_CHAR };
                         let abs_press_r = screen::visible_row_to_abs(scr, mouse_press_r);
                         let abs_r = screen::visible_row_to_abs(scr, r);
                         scr.sel_x0 = mouse_press_c; scr.sel_y0 = abs_press_r;
@@ -507,7 +567,7 @@ fn main() {
                     let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
                                           ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
                     let cell = screen::visible_cell(scr, c, r);
-                    if cell.link_id > 0 {
+                    if cell.link_id > 0 || screen::has_url_at(scr, c, r) {
                         ffi::wl_set_cursor_shape(2); // pointer for hyperlinks
                     } else {
                         ffi::wl_set_cursor_shape(0); // text
@@ -565,13 +625,12 @@ fn main() {
 
                     if btn == 272 { // Left click
                         if pressed {
-                            let cell = screen::visible_cell(scr, c, r);
-                            if ctrl && cell.link_id > 0 {
-                                var link_url: u8[>..] = [];
-                                if screen::get_hyperlink(scr, cell.link_id, link_url) && link_url.len > 0 {
-                                    let _ = ffi::open_url(link_url);
-                                }
+                            var link_url: u8[>..] = [];
+                            if ctrl && screen::url_at_cell(scr, c, r, link_url) {
+                                ctrl_link_press = true;
+                                let _ = ffi::open_url(link_url);
                             } else {
+                                ctrl_link_press = false;
                                 let now = ffi::time_monotonic_ns();
                                 if now - last_click_ns < 400000000 && c == last_click_c && r == last_click_r {
                                     click_count += 1;
@@ -589,12 +648,14 @@ fn main() {
                                         mouse_tracking_press = false;
                                     }
                                     drag_left = true;
+                                    drag_start_y = ptr_y;
+                                    autoscroll_active = false;
                                     if click_count == 2 {
                                         screen::select_word(scr, c, r, ctrl);
                                     } else if click_count == 3 {
                                         screen::select_quote_or_line(scr, c, r);
                                     } else if click_count == 4 {
-                                        screen::select_line(scr, r);
+                                        screen::select_line_at(scr, c, r);
                                     }
                                     screen::extract_selection(scr, sel_out);
                                     if sel_out.len > 0 {
@@ -604,6 +665,8 @@ fn main() {
                                 } else if shift || scr.mouse_mode == 0 {
                                     mouse_tracking_press = false;
                                     drag_left = true;
+                                    drag_start_y = ptr_y;
+                                    autoscroll_active = false;
                                     scr.sel_active = true;
                                     scr.sel_mode = if ctrl { screen::SEL_BLOCK } else { screen::SEL_CHAR };
                                     let abs_r = screen::visible_row_to_abs(scr, r);
@@ -626,8 +689,11 @@ fn main() {
                             }
                         } else {
                             // Button released
-                            if drag_left {
+                            if ctrl_link_press {
+                                ctrl_link_press = false;
+                            } else if drag_left {
                                 drag_left = false;
+                                autoscroll_active = false;
                                 mouse_tracking_press = false;
                                 if scr.sel_active {
                                     if click_count == 1 && scr.sel_x0 == scr.sel_x1 && scr.sel_y0 == scr.sel_y1 && !shift {
@@ -701,10 +767,7 @@ fn main() {
                 } else {
                     screen::scroll_viewport(scr, if delta < 0 { 3 } else { -3 });
                     if drag_left {
-                        let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                              ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
-                        scr.sel_x1 = c;
-                        scr.sel_y1 = screen::visible_row_to_abs(scr, r);
+                        update_drag_endpoint(scr, ptr_x, ptr_y, sc, cfg.padding, title_h, -1);
                     }
                     screen::mark_all_dirty(scr);
                 }

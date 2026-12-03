@@ -95,9 +95,9 @@ fn check_shortcut(keysym: i32, mods: i32) -> i32 {
         if keysym == '+' || keysym == '=' { return ACT_FONT_INC; }
     }
     if ctrl && !alt {
-        if keysym == '+' || keysym == '=' { return ACT_FONT_INC; }
-        if keysym == '-' || keysym == '_' { return ACT_FONT_DEC; }
-        if keysym == '0'                  { return ACT_FONT_RST; }
+        if keysym == '+' || keysym == '=' || keysym == XKB_KP_Add      { return ACT_FONT_INC; }
+        if keysym == '-' || keysym == '_' || keysym == XKB_KP_Subtract { return ACT_FONT_DEC; }
+        if keysym == '0' || keysym == XKB_KP_0                         { return ACT_FONT_RST; }
     }
     if shift && !ctrl && !alt {
         if keysym == XKB_Page_Up   { return ACT_SCROLL_UP; }

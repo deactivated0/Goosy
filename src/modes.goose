@@ -21,7 +21,7 @@ struct UrlItem {
     col_start: i32 = 0,
     col_end: i32 = 0,
     label: u8[..4] = "",
-    url: u8[..256] = "",
+    url: u8[..2048] = "",
 }
 
 struct ModeState {
@@ -205,25 +205,6 @@ fn search_append_text(m: ModeState&, s: screen::Screen&, text: const u8[:]) {
 // -------------------------------------------------------------------------
 // 2. URL Mode (Ctrl+Shift+O)
 // -------------------------------------------------------------------------
-fn is_url_char(cp: u32) -> bool {
-    if cp <= 0x20 || cp >= 0x7F { return false; }
-    if cp == '"' || cp == '\'' || cp == '<' || cp == '>' || cp == '`' ||
-       cp == '{' || cp == '}' || cp == '|' || cp == '\\' || cp == '^' {
-        return false;
-    }
-    return true;
-}
-
-fn row_starts_with(s: screen::Screen&, row: i32, col: i32, prefix: const u8[:]) -> bool {
-    if col + (prefix.len as i32) > s.cols { return false; }
-    for i in 0..prefix.len {
-        if screen::visible_cell(s, col + (i as i32), row).cp != prefix[i] {
-            return false;
-        }
-    }
-    return true;
-}
-
 fn assign_label(dst: u8[..4]&, idx: i32, letters: const u8[:]) {
     dst.clear();
     let n = if letters.len > 0 { letters.len as i32 } else { 1 };
@@ -240,43 +221,51 @@ fn enter_url_mode(m: ModeState&, s: screen::Screen&, letters: const u8[:]) {
     m.url_typed.clear();
     m.url_show_text = false;
 
+    var extracted: u8[>..] = [];
+    var tmp: u8[>..] = [];
+    var prev_row_wrapped_url = false;
     for r in 0..s.rows {
         var c: i32 = 0;
+        let cont_from_prev = prev_row_wrapped_url && (r > 0) &&
+                             screen::history_is_wrapped(s, screen::visible_row_to_abs(s, r - 1));
         while c < s.cols && m.url_count < MAX_URLS {
-            let is_match = row_starts_with(s, r, c, "https://") ||
-                           row_starts_with(s, r, c, "http://") ||
-                           row_starts_with(s, r, c, "ftp://") ||
-                           row_starts_with(s, r, c, "file://");
-            if is_match {
-                var end_c = c;
-                while end_c < s.cols && is_url_char(screen::visible_cell(s, end_c, r).cp) {
+            let cell = screen::visible_cell(s, c, r);
+            if cell.link_id > 0 {
+                let lid = cell.link_id;
+                var end_c = c + 1;
+                while end_c < s.cols && screen::visible_cell(s, end_c, r).link_id == lid {
                     end_c += 1;
                 }
-                // Trim trailing punctuation like '.', ',', ')', ';'
-                while end_c > c {
-                    let last = screen::visible_cell(s, end_c - 1, r).cp;
-                    if last == '.' || last == ',' || last == ')' || last == ']' || last == ';' || last == ':' {
-                        end_c -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                if end_c - c >= 8 {
+                if screen::get_hyperlink(s, lid, extracted) && extracted.len > 0 {
                     var item = UrlItem { row: r, col_start: c, col_end: end_c - 1, .. };
                     assign_label(item.label, m.url_count, letters);
-                    for k in c..end_c {
-                        if item.url.len < 255 {
-                            item.url.push(screen::visible_cell(s, k, r).cp as! u8);
-                        }
-                    }
+                    let lim = if extracted.len > 2047 { 2047 } else { extracted.len };
+                    for k in 0..lim { item.url.push(extracted[k]); }
                     m.urls[m.url_count] = item;
                     m.url_count += 1;
-                    c = end_c;
-                    continue;
                 }
+                c = end_c;
+                continue;
+            }
+            if screen::url_at_cell(s, c, r, extracted) && extracted.len >= 8 {
+                var end_c = c + 1;
+                while end_c < s.cols && screen::url_at_cell(s, end_c, r, tmp) {
+                    end_c += 1;
+                }
+                if !(c == 0 && cont_from_prev) {
+                    var item = UrlItem { row: r, col_start: c, col_end: end_c - 1, .. };
+                    assign_label(item.label, m.url_count, letters);
+                    let lim = if extracted.len > 2047 { 2047 } else { extracted.len };
+                    for k in 0..lim { item.url.push(extracted[k]); }
+                    m.urls[m.url_count] = item;
+                    m.url_count += 1;
+                }
+                c = end_c;
+                continue;
             }
             c += 1;
         }
+        prev_row_wrapped_url = (s.cols > 0) && screen::has_url_at(s, s.cols - 1, r);
     }
 
     if m.url_count > 0 {

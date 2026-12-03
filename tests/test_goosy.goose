@@ -615,6 +615,302 @@ fn test_maximize_restore_preservation() {
     assert(wrap_scr.cy == 1 && wrap_scr.cx == 20);
 }
 
+fn test_autoscroll_and_upward_line_selection() {
+    // 1. Auto-scroll edge zones & distance-based speed curves
+    // Window: content_top=32, content_bottom=788, win_h=792, cell_h=18, scale=1
+    // edge_px = max(18/3, 4) = 6 -> top_trigger = 38, bot_trigger = 782
+    let d_mid, i_mid = screen::calc_autoscroll(300, 32, 788, 792, 18, 1, 200, false);
+    assert(d_mid == 0 && i_mid == -1);
+
+    // Pressing near top of row 0 and dragging horizontally does NOT accidentally scroll
+    let d_h, i_h = screen::calc_autoscroll(35, 32, 788, 792, 18, 1, 34, false);
+    assert(d_h == 0 && i_h == -1);
+
+    // Dragging from interior toward upper edge triggers slow precision scroll (1 line, 55ms)
+    let d_top1, i_top1 = screen::calc_autoscroll(36, 32, 788, 792, 18, 1, 200, false);
+    assert(d_top1 == 1 && i_top1 == 55);
+
+    // Dragging further above window scales up scroll speed (2 lines/18ms, up to 8 lines/16ms)
+    let d_top2, i_top2 = screen::calc_autoscroll(-10, 32, 788, 792, 18, 1, 200, true);
+    assert(d_top2 == 2 && i_top2 == 18);
+    let d_top3, i_top3 = screen::calc_autoscroll(-120, 32, 788, 792, 18, 1, 200, true);
+    assert(d_top3 == 8 && i_top3 == 16);
+
+    // Dragging toward lower edge / maximized bottom screen bezel triggers downward scroll
+    let d_bot1, i_bot1 = screen::calc_autoscroll(785, 32, 788, 792, 18, 1, 200, false);
+    assert(d_bot1 == -1 && i_bot1 == 55);
+    let d_bot2, i_bot2 = screen::calc_autoscroll(930, 32, 788, 792, 18, 1, 200, true);
+    assert(d_bot2 == -8 && i_bot2 == 16);
+
+    // Borderless maximized top/bottom screen edge (content_top=0, win_h=1080)
+    let d_max_top, _ = screen::calc_autoscroll(0, 0, 1080, 1080, 18, 1, 100, false);
+    assert(d_max_top == 1);
+    let d_max_bot, _ = screen::calc_autoscroll(1079, 0, 1080, 1080, 18, 1, 100, false);
+    assert(d_max_bot == -1);
+
+    // 2. Upward multi-screen SEL_LINE selection & complete multi-screen extraction
+    var pal = colors::default_palette();
+    var scr = screen::Screen { .. };
+    screen::init(scr, 20, 3, pal.fg, pal.bg, 20, 0);
+    var par = parser::Parser { .. };
+    parser::feed_slice(par, scr, pal, "aaa\r\nbbb\r\nccc\r\nddd\r\neee\r\nfff");
+    assert(scr.sb_count == 3);
+
+    // Start line selection on bottom live row (abs_line 5 = "fff")
+    screen::select_line(scr, 2);
+    assert(scr.sel_y0 == 5);
+
+    // Simulate auto-scrolling up by 3 lines to top of scrollback and dragging onto row 0 (abs_line 0 = "aaa")
+    screen::scroll_viewport(scr, 3);
+    assert(scr.view_offset == 3);
+    scr.sel_y1 = screen::visible_row_to_abs(scr, 0);
+    assert(scr.sel_y1 == 0);
+
+    // Verify all columns on the top line and bottom line are selected (no x0/x1 inversion)
+    assert(screen::is_selected(scr, 0, 0) && screen::is_selected(scr, 19, 0));
+    screen::scroll_viewport(scr, -3);
+    assert(screen::is_selected(scr, 0, 2) && screen::is_selected(scr, 19, 2));
+
+    var out: u8[>..] = [];
+    screen::extract_selection(scr, out);
+    // "aaa\nbbb\nccc\nddd\neee\nfff" -> 23 bytes
+    assert(out.len == 23);
+    assert(out[0] == 'a' && out[4] == 'b' && out[20] == 'f' && out[22] == 'f');
+}
+
+fn eq_bytes(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+fn test_sidebar_exact_character_selection() {
+    var pal = colors::default_palette();
+    var out: u8[>..] = [];
+
+    // 1. Box-drawing right sidebar (OpenCode/Freebuff style):
+    // Cols 0..24: main area, Col 25: '│', Cols 26..59: right sidebar
+    var scr = screen::Screen { .. };
+    screen::init(scr, 60, 10, pal.fg, pal.bg, 20, 0);
+    var par = parser::Parser { .. };
+    parser::feed_slice(par, scr, pal, "\x1b[?1049h");
+    parser::feed_slice(par, scr, pal, "\x1b[1;1HMAIN_LINE_ZERO_LEFT      \xe2\x94\x82https://example.com/alpha");
+    parser::feed_slice(par, scr, pal, "\x1b[2;1HMAIN_LINE_ONE_SHOULD_NOT \xe2\x94\x82beta/gamma/delta");
+    parser::feed_slice(par, scr, pal, "\x1b[3;1HMAIN_LINE_TWO_LEFT       \xe2\x94\x82status: active");
+
+    // 1a. Multi-row drag inside right sidebar: must select ONLY sidebar cols 26..59, NEVER main pane!
+    scr.sel_active = true;
+    scr.sel_mode = screen::SEL_CHAR;
+    scr.sel_x0 = 26; scr.sel_y0 = 0; // 'h' of https://...
+    scr.sel_x1 = 35; scr.sel_y1 = 1; // 'd' of beta/gamma/delta
+    assert(!screen::is_selected(scr, 0, 1));
+    assert(!screen::is_selected(scr, 24, 1));
+    assert(!screen::is_selected(scr, 25, 0)); // '│' divider excluded
+    assert(!screen::is_selected(scr, 25, 1));
+    assert(screen::is_selected(scr, 26, 0) && screen::is_selected(scr, 59, 0));
+    assert(screen::is_selected(scr, 26, 1) && screen::is_selected(scr, 35, 1));
+    assert(!screen::is_selected(scr, 36, 1));
+    screen::extract_selection(scr, out);
+    assert(eq_bytes(out, "https://example.com/alpha\nbeta/gamma"));
+
+    // 1b. Triple/quad-click inside sidebar selects only sidebar row, not whole terminal width
+    screen::select_line_at(scr, 30, 2);
+    assert(!screen::is_selected(scr, 0, 2) && !screen::is_selected(scr, 25, 2));
+    assert(screen::is_selected(scr, 26, 2) && screen::is_selected(scr, 59, 2));
+    screen::extract_selection(scr, out);
+    assert(eq_bytes(out, "status: active"));
+
+    // 1c. Ctrl+double-click URL touching '│' border excludes '│'
+    screen::select_word(scr, 30, 0, true);
+    screen::extract_selection(scr, out);
+    assert(eq_bytes(out, "https://example.com/alpha"));
+
+    // 1d. Intentional cross-pane drag from main pane into sidebar still spans full range
+    scr.sel_mode = screen::SEL_CHAR;
+    scr.sel_x0 = 0; scr.sel_y0 = 0;
+    scr.sel_x1 = 30; scr.sel_y1 = 1;
+    assert(screen::is_selected(scr, 10, 1));
+    assert(screen::is_selected(scr, 25, 1));
+
+    // 2. Borderless background-shaded right sidebar (OpenCode style):
+    // Cols 0..29: bg default (0x000000), Cols 30..59: bg 0x1E1E2E
+    var bg_scr = screen::Screen { .. };
+    screen::init(bg_scr, 60, 6, pal.fg, pal.bg, 10, 0);
+    var bg_par = parser::Parser { .. };
+    parser::feed_slice(bg_par, bg_scr, pal, "\x1b[1;1HLEFT_CHAT_ROW_ZERO\x1b[1;31H\x1b[48;2;30;30;46mSession Title                 ");
+    parser::feed_slice(bg_par, bg_scr, pal, "\x1b[2;1H\x1b[49mLEFT_CHAT_ROW_ONE \x1b[2;31H\x1b[48;2;30;30;46mhttps://opencode.ai/share/123 ");
+    bg_scr.sel_active = true;
+    bg_scr.sel_mode = screen::SEL_CHAR;
+    bg_scr.sel_x0 = 38; bg_scr.sel_y0 = 0; // 'T' of Title
+    bg_scr.sel_x1 = 48; bg_scr.sel_y1 = 1; // 'o' of opencode
+    assert(!screen::is_selected(bg_scr, 0, 1));
+    assert(!screen::is_selected(bg_scr, 29, 1));
+    assert(screen::is_selected(bg_scr, 30, 1) && screen::is_selected(bg_scr, 48, 1));
+    assert(!screen::is_selected(bg_scr, 49, 1));
+    screen::extract_selection(bg_scr, out);
+    assert(eq_bytes(out, "Title\nhttps://opencode.ai"));
+
+    // 3. Left sidebar with box-drawing divider at col 20
+    var l_scr = screen::Screen { .. };
+    screen::init(l_scr, 60, 5, pal.fg, pal.bg, 10, 0);
+    var l_par = parser::Parser { .. };
+    parser::feed_slice(l_par, l_scr, pal, "\x1b[1;1Hitem_one_long       \xe2\x94\x82MAIN_RIGHT_0");
+    parser::feed_slice(l_par, l_scr, pal, "\x1b[2;1Hitem_two_abc        \xe2\x94\x82MAIN_RIGHT_1");
+    l_scr.sel_active = true;
+    l_scr.sel_mode = screen::SEL_CHAR;
+    l_scr.sel_x0 = 5; l_scr.sel_y0 = 0; // "one_long"
+    l_scr.sel_x1 = 7; l_scr.sel_y1 = 1; // "item_two"
+    assert(screen::is_selected(l_scr, 5, 0) && !screen::is_selected(l_scr, 20, 0));
+    assert(!screen::is_selected(l_scr, 25, 0));
+    assert(screen::is_selected(l_scr, 0, 1) && screen::is_selected(l_scr, 7, 1));
+    screen::extract_selection(l_scr, out);
+    assert(eq_bytes(out, "one_long\nitem_two"));
+
+    // 4. Normal terminal without sidebar preserves full-width multi-line selection
+    var norm_scr = screen::Screen { .. };
+    screen::init(norm_scr, 40, 5, pal.fg, pal.bg, 10, 0);
+    var norm_par = parser::Parser { .. };
+    parser::feed_slice(norm_par, norm_scr, pal, "first line here\r\nsecond line here");
+    norm_scr.sel_active = true;
+    norm_scr.sel_mode = screen::SEL_CHAR;
+    norm_scr.sel_x0 = 6; norm_scr.sel_y0 = 0;
+    norm_scr.sel_x1 = 5; norm_scr.sel_y1 = 1;
+    assert(screen::is_selected(norm_scr, 0, 1));
+    screen::extract_selection(norm_scr, out);
+    assert(eq_bytes(out, "line here\nsecond"));
+}
+
+fn test_antigravity_link_opening() {
+    var pal = colors::default_palette();
+    var out: u8[>..] = [];
+
+    // 1. Plain-text URLs (with balanced parens & trailing punctuation) and file:// links
+    var scr = screen::Screen { .. };
+    screen::init(scr, 80, 10, pal.fg, pal.bg, 20, 0);
+    var par = parser::Parser { .. };
+    parser::feed_slice(par, scr, pal, "see (https://en.wikipedia.org/wiki/Foo_(bar)).\r\n");
+    parser::feed_slice(par, scr, pal, "file:///home/pc/docs/plan.md#L12-L34");
+
+    assert(!screen::has_url_at(scr, 0, 0)); // 's' of see
+    assert(!screen::has_url_at(scr, 4, 0)); // '(' outside URL
+    assert(!screen::has_url_at(scr, 45, 0)); // outer ')'
+    assert(!screen::has_url_at(scr, 46, 0)); // trailing '.'
+    assert(screen::url_at_cell(scr, 10, 0, out));
+    assert(eq_bytes(out, "https://en.wikipedia.org/wiki/Foo_(bar)"));
+
+    assert(screen::url_at_cell(scr, 0, 1, out));
+    assert(eq_bytes(out, "file:///home/pc/docs/plan.md#L12-L34"));
+
+    // 2. Soft-wrapped plain-text URL across rows on narrow screen
+    var wscr = screen::Screen { .. };
+    screen::init(wscr, 40, 6, pal.fg, pal.bg, 10, 0);
+    var wpar = parser::Parser { .. };
+    parser::feed_slice(wpar, wscr, pal, "https://accounts.google.com/o/oauth2/auth?client_id=1234567890abcdef");
+    assert(wscr.wrapped_rows[0] == 1);
+    assert(screen::url_at_cell(wscr, 5, 0, out));
+    assert(eq_bytes(out, "https://accounts.google.com/o/oauth2/auth?client_id=1234567890abcdef"));
+    assert(screen::url_at_cell(wscr, 10, 1, out));
+    assert(eq_bytes(out, "https://accounts.google.com/o/oauth2/auth?client_id=1234567890abcdef"));
+
+    // 3. Long OSC 8 hyperlink (> 512 bytes OAuth/token URL) on alt-screen
+    var lscr = screen::Screen { .. };
+    screen::init(lscr, 60, 6, pal.fg, pal.bg, 10, 0);
+    var lpar = parser::Parser { .. };
+    var long_osc: u8[>..] = [];
+    long_osc.append("\x1b[?1049h\x1b]8;;https://accounts.google.com/o/oauth2/v2/auth?token=");
+    for _ in 0..600 { long_osc.push('a'); }
+    long_osc.append("\x1b\\SignIn\x1b]8;;\x1b\\\r\nplain (https://example.org/wrapped-check)");
+    parser::feed_slice(lpar, lscr, pal, long_osc);
+
+    assert(screen::url_at_cell(lscr, 2, 0, out));
+    assert(out.len == 651);
+    assert(out[0] == 'h' && out[out.len - 1] == 'a');
+
+    // 4. URL Jump Mode (Ctrl+Shift+O) detects both OSC 8 labeled links & plain URLs
+    var ms = modes::new_state();
+    modes::enter_url_mode(ms, lscr, "sadf");
+    assert(ms.kind == modes::MODE_URL);
+    assert(ms.url_count == 2);
+    assert(ms.urls[0].url.len == 651);
+    assert(eq_bytes(ms.urls[1].url, "https://example.org/wrapped-check"));
+}
+
+fn test_osc_utf8_title_and_zoom_reflow() {
+    var pal = colors::default_palette();
+    var scr = screen::Screen { .. };
+    screen::init(scr, 80, 24, pal.fg, pal.bg, 100, 0);
+    var par = parser::Parser { .. };
+
+    // 1. Codex animated OSC 0 / OSC 2 Braille spinner titles split across arbitrary byte boundaries
+    let seq1 = "\x1b]0;\xe2\xa0";
+    let seq2 = "\x8b Codex \xe2\x80\x94 Working\xe2\x80\xa6 \xf0\x9f\x9a\x80\x07";
+    parser::feed_slice(par, scr, pal, seq1);
+    parser::feed_slice(par, scr, pal, seq2);
+    assert(scr.title_dirty);
+    assert(eq_bytes(scr.title, "⠋ Codex — Working… 🚀"));
+
+    // Verify full Braille spinner sequence updates cleanly via OSC 2
+    parser::feed_slice(par, scr, pal, "\x1b]2;⠙⠹⠸⠼⠴⠦⠧⠇⠏ Done\x1b\\");
+    assert(eq_bytes(scr.title, "⠙⠹⠸⠼⠴⠦⠧⠇⠏ Done"));
+
+    // Verify 255-byte title cap never truncates in the middle of a multi-byte UTF-8 sequence
+    var long_title: u8[>..] = [];
+    long_title.append("\x1b]0;");
+    for _ in 0..254 { long_title.push('A'); }
+    long_title.append("⠋"); // 3 bytes; byte 254 + 3 = 257 > 255 so '⠋' must be omitted whole
+    long_title.push(0x07);
+    parser::feed_slice(par, scr, pal, long_title);
+    assert(scr.title.len == 254);
+    assert(scr.title[253] == 'A');
+
+    // Verify title UTF-8 incremental decode produces expected codepoint count and column width
+    var dec = utf8::Decoder { .. };
+    var title_cols: i32 = 0;
+    var title_len: i32 = 0;
+    parser::feed_slice(par, scr, pal, "\x1b]0;⠋ Codex\x07");
+    for i in 0..scr.title.len {
+        let cp, ready = utf8::feed(dec, scr.title[i]);
+        if ready {
+            title_cols += utf8::cell_width(cp);
+            title_len += 1;
+        }
+    }
+    assert(title_len == 7);
+    assert(title_cols == 7);
+
+    // 2. Keypad zoom shortcuts match regular Ctrl+/Ctrl-/Ctrl+0
+    assert(input::check_shortcut(input::XKB_KP_Add, ffi::MOD_CTRL) == input::ACT_FONT_INC);
+    assert(input::check_shortcut(input::XKB_KP_Subtract, ffi::MOD_CTRL) == input::ACT_FONT_DEC);
+    assert(input::check_shortcut(input::XKB_KP_0, ffi::MOD_CTRL) == input::ACT_FONT_RST);
+
+    // 3. Zoom grid reflow and cursor preservation across shrink / expand / restore cycles
+    var zscr = screen::Screen { .. };
+    screen::init(zscr, 80, 24, pal.fg, pal.bg, 100, 0);
+    var zpar = parser::Parser { .. };
+    parser::feed_slice(zpar, zscr, pal, "line-one-content-across-columns\r\nprompt> cursor_here");
+    assert(zscr.cy == 1 && zscr.cx == 19);
+
+    // Zoom in: 80x24 -> 53x16
+    screen::resize(zscr, 53, 16);
+    assert(zscr.cols == 53 && zscr.rows == 16);
+    assert(zscr.cy >= 0 && zscr.cy < zscr.rows);
+    assert(zscr.cx >= 0 && zscr.cx < zscr.cols);
+
+    // Zoom out: 53x16 -> 100x30
+    screen::resize(zscr, 100, 30);
+    assert(zscr.cols == 100 && zscr.rows == 30);
+
+    // Restore: 100x30 -> 80x24 preserves both lines without duplication or cursor corruption
+    screen::resize(zscr, 80, 24);
+    assert(zscr.cols == 80 && zscr.rows == 24);
+    assert(zscr.cy == 1 && zscr.cx == 19);
+    assert(screen::visible_cell(zscr, 0, 0).cp == 'l');
+    assert(screen::visible_cell(zscr, 0, 1).cp == 'p');
+    assert(screen::visible_cell(zscr, 0, 2).cp == 0x20);
+}
+
 fn main() {
     test_utf8_decoding();
     test_osc7_and_osc133_prompt_jumps();
@@ -630,5 +926,9 @@ fn main() {
     test_command_output_selection_and_combining();
     test_selection_scroll_and_multiscreen();
     test_maximize_restore_preservation();
+    test_autoscroll_and_upward_line_selection();
+    test_sidebar_exact_character_selection();
+    test_antigravity_link_opening();
+    test_osc_utf8_title_and_zoom_reflow();
     print("goosy: all Goose unit tests passed");
 }

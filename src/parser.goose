@@ -21,7 +21,7 @@ let ST_DCS_DATA   = 8;
 let ST_APC_DATA   = 9;
 
 let MAX_PARAMS = 16;
-let MAX_OSC    = 512;
+let MAX_OSC    = 4096;
 
 root struct Parser {
     state: i32 = 0,
@@ -36,7 +36,7 @@ root struct Parser {
     intermediate: u8 = 0,
     osc_esc_seen: bool = false,
     esc_seen: bool = false,
-    osc_buf: u8[..512] = [],
+    osc_buf: u8[..4096] = [],
     dcs_buf: u8[>..] = [],
     apc_buf: u8[>..] = [],
     allow_osc52: bool = false,
@@ -445,9 +445,18 @@ fn dispatch_osc(p: Parser&, s: screen::Screen&) {
     let payload = p.osc_buf[(semi + 1)..];
     if cmd == 0 || cmd == 2 {
         s.title.clear();
+        var dec = utf8::Decoder { .. };
+        var enc: u8[>..] = [];
         for i in 0..payload.len {
-            let b = payload[i];
-            if b >= 0x20 && b != 0x7F && s.title.len < 255 { s.title.push(b); }
+            let cp, ready = utf8::feed(dec, payload[i]);
+            if ready {
+                if cp >= 0x20 && cp != 0x7F && !(cp >= 0x80 && cp < 0xA0) {
+                    enc.clear();
+                    utf8::encode_to(enc, cp);
+                    if s.title.len + enc.len > 255 { break; }
+                    for k in 0..enc.len { s.title.push(enc[k]); }
+                }
+            }
         }
         s.title_dirty = true;
     } else if cmd == 7 {

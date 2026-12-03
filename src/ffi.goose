@@ -33,6 +33,7 @@ let POLL_PTY     = 2;
 let POLL_SIGNAL  = 4;
 let POLL_PTY_HUP = 8;
 let POLL_TIMER   = 16;
+let POLL_AUX     = 32;
 
 // POSIX PTY & safe process helpers
 extern fn pty_spawn(shell_override: const u8[:], term_env: const u8[:],
@@ -92,6 +93,8 @@ extern fn wl_clipboard_read(out_buf: u8[:]) -> i64 = "goosy_wl_clipboard_read";
 extern fn wl_primary_set(text: const u8[:]) -> i32 = "goosy_wl_primary_set";
 extern fn wl_primary_request() -> i32 = "goosy_wl_primary_request";
 extern fn wl_primary_read(out_buf: u8[:]) -> i64 = "goosy_wl_primary_read";
+extern fn wl_clipboard_service() = "goosy_wl_clipboard_service";
+extern fn wl_clipboard_next_timeout_ms() -> i32 = "goosy_wl_clipboard_next_timeout_ms";
 extern fn wl_close() = "goosy_wl_close";
 
 // FreeType + Fontconfig + HarfBuzz
@@ -100,6 +103,10 @@ extern fn font_resize(size_pt: i32, dpi: i32) -> i32 = "goosy_font_resize";
 extern fn font_cell_width() -> i32 = "goosy_font_cell_width";
 extern fn font_cell_height() -> i32 = "goosy_font_cell_height";
 extern fn font_baseline() -> i32 = "goosy_font_baseline";
+extern fn font_ui_cell_width() -> i32 = "goosy_font_ui_cell_width";
+extern fn font_ui_cell_height() -> i32 = "goosy_font_ui_cell_height";
+extern fn font_ui_baseline() -> i32 = "goosy_font_ui_baseline";
+extern fn font_generation() -> u32 = "goosy_font_generation";
 extern fn font_is_rtl(cp: u32) -> i32 = "goosy_font_is_rtl";
 extern fn font_close() = "goosy_font_close";
 

@@ -66,9 +66,19 @@ static int32_t g_cur_scale = 1;
 /* Simple glyph atlas packing */
 static gl_atlas_slot_t g_atlas_slots[MAX_GL_ATLAS_SLOTS];
 static int32_t         g_atlas_slot_count = 0;
-static int32_t         g_atlas_cur_x = 1;
-static int32_t         g_atlas_cur_y = 1;
+static int32_t         g_atlas_cur_x = 2;
+static int32_t         g_atlas_cur_y = 2;
 static int32_t         g_atlas_row_h = 0;
+static uint32_t        g_atlas_font_gen = 0;
+
+static void gl_reset_atlas(uint32_t font_gen) {
+    memset(g_atlas_slots, 0, sizeof(g_atlas_slots));
+    g_atlas_slot_count = 0;
+    g_atlas_cur_x = 2;
+    g_atlas_cur_y = 2;
+    g_atlas_row_h = 0;
+    g_atlas_font_gen = font_gen;
+}
 
 static const char *g_vert_src =
     "attribute vec2 in_pos;\n"
@@ -229,6 +239,7 @@ static bool gl_init(void) {
 
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    gl_reset_atlas(0);
     return true;
 }
 
@@ -266,16 +277,16 @@ static gl_atlas_slot_t *gl_get_or_upload_glyph(uint32_t cp, uint8_t style) {
     const goosy_glyph_t *g = goosy_font_get_glyph(cp, style);
     if (!g || !g->bitmap || g->width <= 0 || g->height <= 0) return NULL;
 
-    if (g_atlas_cur_x + g->width + 1 >= GL_ATLAS_SIZE) {
-        g_atlas_cur_x = 1;
-        g_atlas_cur_y += g_atlas_row_h + 1;
+    if (g_atlas_cur_x + g->width + 2 >= GL_ATLAS_SIZE) {
+        g_atlas_cur_x = 2;
+        g_atlas_cur_y += g_atlas_row_h + 2;
         g_atlas_row_h = 0;
     }
-    if (g_atlas_cur_y + g->height + 1 >= GL_ATLAS_SIZE) {
+    if (g_atlas_cur_y + g->height + 2 >= GL_ATLAS_SIZE) {
         /* Atlas full: reset packaging */
         g_atlas_slot_count = 0;
-        g_atlas_cur_x = 1;
-        g_atlas_cur_y = 1;
+        g_atlas_cur_x = 2;
+        g_atlas_cur_y = 2;
         g_atlas_row_h = 0;
     }
     if (g_atlas_slot_count >= MAX_GL_ATLAS_SLOTS) {
@@ -284,14 +295,20 @@ static gl_atlas_slot_t *gl_get_or_upload_glyph(uint32_t cp, uint8_t style) {
 
     int32_t gx = g_atlas_cur_x;
     int32_t gy = g_atlas_cur_y;
+    int32_t pad_w = g->width + 2;
+    int32_t pad_h = g->height + 2;
+    size_t pad_sz = (size_t)pad_w * (size_t)pad_h;
+
     glBindTexture(GL_TEXTURE_2D, g_atlas);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (g->is_color) {
-        uint8_t *alpha_buf = (uint8_t *)malloc((size_t)g->width * (size_t)g->height);
-        if (alpha_buf) {
+    uint8_t stack_buf[4096];
+    uint8_t *pad_buf = (pad_sz <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(pad_sz);
+    if (pad_buf) {
+        memset(pad_buf, 0, pad_sz);
+        if (g->is_color) {
             for (int32_t r = 0; r < g->height; r++) {
                 const uint8_t *src_row = g->bitmap + (size_t)r * (size_t)g->stride;
-                uint8_t *dst_row = alpha_buf + (size_t)r * (size_t)g->width;
+                uint8_t *dst_row = pad_buf + (size_t)(r + 1) * (size_t)pad_w + 1;
                 for (int32_t c = 0; c < g->width; c++) {
                     uint8_t b = src_row[c * 4 + 0];
                     uint8_t gr = src_row[c * 4 + 1];
@@ -301,11 +318,15 @@ static gl_atlas_slot_t *gl_get_or_upload_glyph(uint32_t cp, uint8_t style) {
                     dst_row[c] = (a > 0) ? (lum > 30 ? lum : a) : 0;
                 }
             }
-            glTexSubImage2D(GL_TEXTURE_2D, 0, gx, gy, g->width, g->height, GL_ALPHA, GL_UNSIGNED_BYTE, alpha_buf);
-            free(alpha_buf);
+        } else {
+            for (int32_t r = 0; r < g->height; r++) {
+                memcpy(pad_buf + (size_t)(r + 1) * (size_t)pad_w + 1,
+                       g->bitmap + (size_t)r * (size_t)g->stride,
+                       (size_t)g->width);
+            }
         }
-    } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, gx, gy, g->width, g->height, GL_ALPHA, GL_UNSIGNED_BYTE, g->bitmap);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, gx - 1, gy - 1, pad_w, pad_h, GL_ALPHA, GL_UNSIGNED_BYTE, pad_buf);
+        if (pad_buf != stack_buf) free(pad_buf);
     }
 
     gl_atlas_slot_t *slot = &g_atlas_slots[g_atlas_slot_count++];
@@ -321,7 +342,7 @@ static gl_atlas_slot_t *gl_get_or_upload_glyph(uint32_t cp, uint8_t style) {
     slot->width = g->width;
     slot->height = g->height;
 
-    g_atlas_cur_x += g->width + 1;
+    g_atlas_cur_x += g->width + 2;
     if (g->height > g_atlas_row_h) g_atlas_row_h = g->height;
     return slot;
 }
@@ -495,11 +516,12 @@ static void gl_cell_ext(int32_t px, int32_t py, int32_t cell_w, int32_t cell_h,
     if (gl_render_procedural_glyph(px, py, total_w, cell_h, codepoint, fg_rgb, bg_rgb)) {
         /* rendered procedurally */
     } else if (codepoint > 0x20U) {
-        uint8_t style = (uint8_t)(attr_flags & 0x03U);
+        uint8_t style = (uint8_t)(attr_flags & 0x83U);
+        int32_t bl = (style & 0x80U) ? goosy_font_ui_baseline() : goosy_font_baseline();
         gl_atlas_slot_t *slot = gl_get_or_upload_glyph(codepoint, style);
         if (slot) {
             float gx = (float)(px + slot->bearing_x);
-            float gy = (float)(py + goosy_font_baseline() - slot->bearing_y);
+            float gy = (float)(py + bl - slot->bearing_y);
             uint32_t argb = 0xFF000000U | (fg_rgb & 0x00FFFFFFU);
             gl_push_quad(gx, gy, (float)slot->width, (float)slot->height,
                          slot->u0, slot->v0, slot->u1, slot->v1, argb);
@@ -602,6 +624,13 @@ static int32_t gl_begin(uint32_t bg_rgb) {
     if (!g_egl_dpy || !g_egl_surf || !g_egl_ctx) return -1;
     eglMakeCurrent(g_egl_dpy, g_egl_surf, g_egl_surf, g_egl_ctx);
 
+    uint32_t fgen = goosy_font_generation();
+    if (g_atlas_font_gen != fgen ||
+        g_atlas_cur_y > (GL_ATLAS_SIZE * 3) / 4 ||
+        g_atlas_slot_count >= (MAX_GL_ATLAS_SLOTS * 3) / 4) {
+        gl_reset_atlas(fgen);
+    }
+
     int32_t vp_w = g_cur_w * g_cur_scale;
     int32_t vp_h = g_cur_h * g_cur_scale;
     glViewport(0, 0, vp_w, vp_h);
@@ -672,6 +701,7 @@ static void gl_cleanup(void) {
     if (g_egl_ctx != EGL_NO_CONTEXT)  { eglDestroyContext(g_egl_dpy, g_egl_ctx);  g_egl_ctx = EGL_NO_CONTEXT; }
     if (g_egl_win)  { wl_egl_window_destroy(g_egl_win); g_egl_win = NULL; }
     if (g_egl_dpy != EGL_NO_DISPLAY)  { eglTerminate(g_egl_dpy); g_egl_dpy = EGL_NO_DISPLAY; }
+    gl_reset_atlas(0);
 }
 
 goosy_renderer_backend_t g_backend_gl = {
