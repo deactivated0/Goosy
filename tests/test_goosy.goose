@@ -1189,6 +1189,101 @@ fn test_deep_scrollback_offscreen_persistence() {
     assert(eq_bytes(out, "target_nonmono"));
 }
 
+fn test_engine_scroll_down_alt_screen_and_live_invalidation() {
+    let pal = colors::default_palette();
+    var out: u8[>..] = [];
+
+    // 1. Full-screen scroll_down (\x1b[2T) + subsequent scrollback push must keep monotonic tracking safe
+    var s1 = screen::Screen { .. };
+    screen::init(s1, 60, 10, pal.fg, pal.bg, 500, 0);
+    var p1 = parser::Parser { .. };
+    parser::init(p1, false);
+    for n in 1..19 {
+        var line: u8[>..] = [];
+        line.append("Row ");
+        line.push(('0' + (n / 10)) as! u8);
+        line.push(('0' + (n % 10)) as! u8);
+        line.append(" payload\r\n");
+        parser::feed_slice(p1, s1, pal, line);
+    }
+    let abs_live = s1.sb_count + 4;
+    screen::set_sel_abs(s1, screen::SEL_CHAR, 0, abs_live, 13, abs_live);
+    var orig: u8[>..] = [];
+    screen::extract_selection(s1, orig);
+    assert(s1.sel_active && orig.len > 0);
+    parser::feed_slice(p1, s1, pal, "\x1b[2T");
+    for n in 19..80 {
+        var line: u8[>..] = [];
+        line.append("More ");
+        line.push(('0' + (n / 10)) as! u8);
+        line.push(('0' + (n % 10)) as! u8);
+        line.append("\r\n");
+        parser::feed_slice(p1, s1, pal, line);
+    }
+    assert(s1.sel_active);
+    assert(!s1.sb_ids_monotonic);
+    assert(screen::sel_abs_y0(s1) >= 0);
+    screen::extract_selection(s1, out);
+    assert(eq_bytes(out, orig));
+
+    // Scroll far offscreen below (top of scrollback) and offscreen above (live bottom), then back
+    let target_abs = screen::sel_abs_y0(s1);
+    screen::scroll_viewport(s1, s1.sb_count);
+    assert(screen::abs_to_visible_row(s1, target_abs) >= s1.rows);
+    assert(s1.sel_active);
+    screen::scroll_viewport(s1, -s1.sb_count);
+    assert(screen::abs_to_visible_row(s1, target_abs) < 0);
+    assert(s1.sel_active);
+    let delta_to_view = s1.sb_count - target_abs + 2;
+    screen::scroll_viewport(s1, delta_to_view);
+    let vr = screen::abs_to_visible_row(s1, target_abs);
+    assert(vr >= 0 && vr < s1.rows);
+    assert(screen::is_selected(s1, 0, vr) && screen::is_selected(s1, 13, vr));
+    screen::extract_selection(s1, out);
+    assert(eq_bytes(out, orig));
+
+    // 2. Entering and leaving alternate screen (Micro/OpenCode/Antigravity CLI) preserves primary selection
+    parser::feed_slice(p1, s1, pal, "\x1b[?1049h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[2JTUI screen\r\n");
+    assert(s1.alt_screen && !s1.sel_active);
+    parser::feed_slice(p1, s1, pal, "\x1b[?1049l");
+    assert(!s1.alt_screen && s1.sel_active);
+    screen::extract_selection(s1, out);
+    assert(eq_bytes(out, orig));
+
+    // 3. Alt-screen mouse-tracking app updates:
+    //    - Unrelated row/spinner writes preserve selection
+    //    - Identical text repaint preserves selection
+    //    - Overwriting selected cells with different text clears stale highlight
+    var s2 = screen::Screen { .. };
+    screen::init(s2, 60, 12, pal.fg, pal.bg, 500, 0);
+    var p2 = parser::Parser { .. };
+    parser::init(p2, false);
+    parser::feed_slice(p2, s2, pal, "\x1b[?1049h\x1b[2J\x1b[5;1HLine 005: micro text\x1b[12;1Hstatus: idle");
+    screen::set_sel_abs(s2, screen::SEL_CHAR, 0, 4, 15, 4);
+    screen::extract_selection(s2, out);
+    assert(s2.sel_active && eq_bytes(out, "Line 005: micro"));
+
+    // Spinner/status bar update on row 11 must NOT clear row 4 selection
+    parser::feed_slice(p2, s2, pal, "\x1b[12;9Hspin");
+    assert(s2.sel_active);
+    screen::extract_selection(s2, out);
+    assert(eq_bytes(out, "Line 005: micro"));
+
+    // Identical repaint over row 4 must NOT clear row 4 selection
+    parser::feed_slice(p2, s2, pal, "\x1b[5;1HLine 005: micro text");
+    assert(s2.sel_active && screen::is_selected(s2, 2, 4));
+
+    // Scrolling content via CUP overwrite with DIFFERENT text must clear stale highlight
+    parser::feed_slice(p2, s2, pal, "\x1b[5;1HLine 055: OTHER TEXT");
+    assert(!s2.sel_active);
+
+    // 4. DECSET ?1007 alternate scroll mode tracking
+    parser::feed_slice(p2, s2, pal, "\x1b[?1007l");
+    assert(!s2.alt_scroll_mode);
+    parser::feed_slice(p2, s2, pal, "\x1b[?1007h");
+    assert(s2.alt_scroll_mode);
+}
+
 fn main() {
     test_utf8_decoding();
     test_osc7_and_osc133_prompt_jumps();
@@ -1210,5 +1305,6 @@ fn main() {
     test_osc_utf8_title_and_zoom_reflow();
     test_selection_anchoring_output_resize_zoom();
     test_deep_scrollback_offscreen_persistence();
+    test_engine_scroll_down_alt_screen_and_live_invalidation();
     print("goosy: all Goose unit tests passed");
 }

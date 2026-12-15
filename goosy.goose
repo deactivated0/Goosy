@@ -439,9 +439,11 @@ fn main() {
                             }
                         }
                     } else if !input::is_modifier_key(sym) {
-                        if scr.view_offset > 0 { scr.view_offset = 0; screen::mark_all_dirty(scr); }
                         input::translate_key(key_out, sym, mods, key_utf8[..ulen], scr.app_cursor, scr.kitty_keyboard_flags);
-                        if key_out.len > 0 { ffi::pty_write(key_out); }
+                        if key_out.len > 0 {
+                            if scr.view_offset > 0 { scr.view_offset = 0; screen::mark_all_dirty(scr); }
+                            ffi::pty_write(key_out);
+                        }
                     }
                 }
             } else if ev == ffi::EV_CLIPBOARD_DATA || ev == ffi::EV_PRIMARY_DATA {
@@ -746,6 +748,16 @@ fn main() {
                                               ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
                         let mbtn: i32 = if delta < 0 { 64 } else { 65 };
                         input::encode_mouse(mouse_out, scr, mbtn, c, r, true);
+                        if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
+                    } else if !drag_left && !drag_right && scr.alt_screen && scr.alt_scroll_mode && !shift {
+                        mouse_out.clear();
+                        let dir_b: u8 = if delta < 0 { 'A' } else { 'B' };
+                        let mid_b: u8 = if scr.app_cursor { 'O' } else { '[' };
+                        for _ in 0..3 {
+                            mouse_out.push(0x1B);
+                            mouse_out.push(mid_b);
+                            mouse_out.push(dir_b);
+                        }
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                     } else {
                         screen::scroll_viewport(scr, if delta < 0 { 3 } else { -3 });

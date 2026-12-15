@@ -189,6 +189,7 @@ fn apply_dec_private_mode(s: screen::Screen&, mode: i32, enable: bool) {
         },
         1000, 1002, 1003 => { s.mouse_mode = if enable { mode } else { 0 }; },
         1006 => { s.mouse_sgr = enable; },
+        1007 => { s.alt_scroll_mode = enable; },
         2004 => { s.bracketed_paste = enable; },
         _ => {},
     }
@@ -705,7 +706,7 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
     let n = data.len;
     while i < n {
         // Fast-path: chunk consecutive printable ASCII, newlines, and inline SGR in ST_GROUND
-        if p.state == ST_GROUND && p.utf8_dec.expected == 0 {
+        if p.state == ST_GROUND && p.utf8_dec.expected == 0 && !screen::sel_overlaps_live(s) {
             let eff_sb_cap = if s.alt_screen { 0 } else { s.sb_cap_lines };
             if eff_sb_cap > 0 && s.sb_cells.len < (eff_sb_cap as i64) * s.sb_cols {
                 let max_cells = (eff_sb_cap as i64) * s.sb_cols;
