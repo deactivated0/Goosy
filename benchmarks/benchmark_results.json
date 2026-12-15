@@ -1,18 +1,78 @@
 {
+  "schema_version": 2,
   "metadata": {
     "os": "Linux 7.3.4-1-cachyos (x86_64)",
     "cpu": "AMD Ryzen 5 3600 6-Core Processor",
     "cores": 12,
     "wayland_display": "wayland-0"
   },
+  "measurement_date": "2026-12-15",
+  "history_note": "Merged historical Goosy 0.2 measurements and current Goosy 2.0 measurements. Goosy 2.0 readback uses strace execve -> first Wayland sendmsg for startup and a 5 MB engine benchmark for throughput; older terminals use median 5-run startup and 10 MB verified drain streaming. Do not compare columns with different methods without the footnotes.",
   "microbenchmarks": {
-    "plain_ascii_mbs": 54.0,
-    "sgr_truecolor_mbs": 104.0,
-    "scroll_lines_per_sec": 438596.0
+    "goosy_0_2": {
+      "plain_ascii_mbs": 54.0,
+      "sgr_truecolor_mbs": 104.0,
+      "scroll_lines_per_sec": 438596.0
+    },
+    "goosy_2_0": {
+      "plain_ascii_mbs": 73.0,
+      "sgr_truecolor_mbs": 54.0,
+      "scroll_lines_per_sec": 1600000.0,
+      "method": "benchmarks/benchmark_engine.goose, 5 MB in-memory stream, 50k scrollback lines",
+      "observed_ranges": {
+        "plain_ascii_mbs": [
+          73.0,
+          89.0
+        ],
+        "sgr_truecolor_mbs": [
+          53.0,
+          66.0
+        ],
+        "scroll_lines_per_sec": [
+          1280000.0,
+          2173913.0
+        ]
+      }
+    }
+  },
+  "goosy_2_0": {
+    "version": "2.0.0",
+    "implementation": "100% pure Goose with direct system-library FFI; Pixman software backend",
+    "binary_size_mb": 0.50222,
+    "startup": {
+      "cold_ms": 5.1,
+      "method": "strace execve -> first Wayland sendmsg on labwc"
+    },
+    "idle": {
+      "rss_mb": 11.4,
+      "pss_mb": 4.76,
+      "cpu_ticks": 0
+    },
+    "microbenchmarks": {
+      "plain_ascii_mbs": 73.0,
+      "sgr_truecolor_mbs": 54.0,
+      "scroll_lines_per_sec": 1600000.0,
+      "method": "benchmarks/benchmark_engine.goose, 5 MB in-memory stream, 50k scrollback lines",
+      "observed_ranges": {
+        "plain_ascii_mbs": [
+          73.0,
+          89.0
+        ],
+        "sgr_truecolor_mbs": [
+          53.0,
+          66.0
+        ],
+        "scroll_lines_per_sec": [
+          1280000.0,
+          2173913.0
+        ]
+      }
+    },
+    "notes": "RSS sampled after 2 s idle under load average ~6; throughput varies with host load. SGR throughput is lower than the 0.2 C fast path because the hot loop is pure Goose."
   },
   "terminals": [
     {
-      "name": "Goosy (Pixman)",
+      "name": "Goosy 0.2 (Pixman)",
       "bin_size_mb": 0.38881683349609375,
       "startup": {
         "cold_ms": 31.724175999897852,
@@ -48,7 +108,7 @@
       }
     },
     {
-      "name": "Goosy (OpenGL)",
+      "name": "Goosy 0.2 (OpenGL)",
       "bin_size_mb": 0.38881683349609375,
       "startup": {
         "cold_ms": 113.77217800009021,
@@ -84,7 +144,7 @@
       }
     },
     {
-      "name": "Goosy (Vulkan)",
+      "name": "Goosy 0.2 (Vulkan)",
       "bin_size_mb": 0.38881683349609375,
       "startup": {
         "cold_ms": 114.187819000108,

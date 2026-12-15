@@ -21,7 +21,7 @@ FFI to system libraries.
 - Deleted `native/` (C sources, headers and generated protocol C) and all C tests.
 
 ### Performance
-- Idle RSS: 11.5 MB (from 61.9 MB baseline).
+- Idle RSS: 11.4 MB (from 32.2 MB 0.2 Pixman baseline).
 - Cold startup: 5.1 ms exec → first Wayland request.
 - Idle CPU: 0 ticks over 2 s.
 - Engine benchmarks: 73 MB/s plain, 54 MB/s SGR, 1,600,000 scrollback lines/s.

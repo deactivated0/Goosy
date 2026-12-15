@@ -34,7 +34,7 @@ labwc, 1024×640 window):
 
 | Metric | Target | Result |
 |:---|---:|---:|
-| Idle RSS | ≤ 15 MB | **11.5 MB** |
+| Idle RSS | ≤ 15 MB | **11.4 MB** |
 | Cold startup (exec → first Wayland request) | ≤ 25 ms | **5.1 ms** |
 | Idle CPU | 0% | **0 ticks / 2 s** |
 | Plain throughput | ≥ 65 MB/s | **73 MB/s** |

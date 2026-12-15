@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/Binary%20Size-~514%20KB-success.svg?style=flat-square" alt="Binary Size ~514 KB">
   <img src="https://img.shields.io/badge/Cold%20Start-5.1%20ms-success.svg?style=flat-square" alt="Cold Start 5.1 ms">
   <img src="https://img.shields.io/badge/Idle%20CPU-0.0%25%20(0%20ticks)-success.svg?style=flat-square" alt="Zero Idle CPU">
-  <img src="https://img.shields.io/badge/Idle%20RSS-11.5%20MB-success.svg?style=flat-square" alt="Idle RSS 11.5 MB">
+  <img src="https://img.shields.io/badge/Idle%20RSS-11.4%20MB-success.svg?style=flat-square" alt="Idle RSS 11.4 MB">
   <img src="https://img.shields.io/badge/Throughput-73%20MB%2Fs-success.svg?style=flat-square" alt="Throughput 73 MB/s">
 </p>
 
@@ -82,15 +82,24 @@ Engineered entirely in the [Goose programming language](https://aardappel.github
 
 ## Empirical Benchmarks
 
-Measured on the same machine (Artix Linux x86_64, AMD Ryzen 5 3600, Linux 7.3.4) under labwc. RSS is read from `/proc/$PID/status` after 2 s idle; startup is strace time from `execve` to the first Wayland `sendmsg`; throughput uses the in-repo 5 MB engine benchmark.
+Merged results from the current Goosy 2.0 run and the saved historical 0.2 matrix in [`benchmarks/benchmark_results.json`](benchmarks/benchmark_results.json). Full details are in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md). All rows use the same host: Artix Linux x86_64, AMD Ryzen 5 3600 (12 threads), Linux 7.3.4, labwc.
 
-| Terminal Emulator | Binary Size | Cold Startup (exec → first Wayland request) | Steady Idle RSS | Idle CPU (2 s) | Plain Throughput | SGR Throughput | Scrollback |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Goosy 2.0 (pure Goose, Pixman FFI)** | 514 KB | **5.1 ms** | **11.5 MB** | **0 ticks (0%)** | **73 MB/s** | **54 MB/s** | **1,600,000 lines/s** |
-| Goosy 0.2 (Goose + C99 bridge, Pixman) | ~390 KB | 31.7 ms | 61.9 MB | 0 ticks | 55.6 MB/s | — | 485,436 lines/s |
-| Foot (historical README measurement, not re-run) | 480 KB | 64.0 ms | 20.9 MB | 0 ticks | 98.2 MB/s | — | — |
+| Terminal Emulator | Backend | Binary Size | Cold Startup | Steady Idle RSS | Idle PSS | Idle CPU (2 s) | Throughput |
+|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Goosy 2.0 (pure Goose)** | Pixman FFI | 514 KB | **5.1 ms**¹ | **11.4 MB** | **4.76 MB** | **0 ticks (0%)** | **73 MB/s**² |
+| Goosy 0.2 (Pixman) | C99 + Pixman | 0.39 MB | 31.7 ms | 32.2 MB (18.6 quiet) | 21.4 MB | 0 ticks | 55.6 MB/s³ |
+| Goosy 0.2 (OpenGL) | C99 + EGL/GLES | 0.39 MB | 113.8 ms | 81.1 MB | 67.1 MB | 0 ticks | 56.8 MB/s³ |
+| Goosy 0.2 (Vulkan) | C99 + Vulkan | 0.39 MB | 63.7 ms | 42.1 MB | 27.5 MB | 0 ticks | 52.1 MB/s³ |
+| Foot | C99 + wl_shm | 0.48 MB | 64.0 ms | 20.9 MB | 9.4 MB | 0 ticks | 98.2 MB/s³ |
+| Alacritty | Rust + OpenGL | 8.30 MB | 164.0 ms | 93.3 MB | 78.1 MB | 1 tick | 55.1 MB/s³ |
+| Kitty | Python + C + OpenGL | 0.10 MB* | 314.2 ms | 124.7 MB | 104.7 MB | 0 ticks | 80.1 MB/s³ |
+| Konsole | C++ / Qt6 | 0.05 MB* | 289.3 ms | 100.1 MB | 69.7 MB | 0 ticks | 27.0 MB/s³ |
 
-All Goosy 2.0 targets are met: idle RSS ≤ 15 MB, cold startup ≤ 25 ms, idle CPU 0%, plain throughput ≥ 65 MB/s, scrollback ≥ 550,000 lines/s. The SGR path is 54 MB/s after replacing the C fast path with a pure Goose parser.
+¹ Goosy 2.0 startup is strace time from `execve` to the first Wayland `sendmsg`. Rows marked ³ use the historical median of 5 cold runs spawning `true`, so the startup numbers use different methods.
+² Goosy 2.0 throughput is the 5 MB in-repo engine benchmark (observed range 73–89 MB/s under host load). Rows marked ³ use 10 MB verified end-to-end streaming with `\033[c` drain synchronization.
+\* Kitty and Konsole binary sizes are launcher stubs; their runtime libraries are much larger.
+
+Goosy 2.0 meets all targets: idle RSS ≤ 15 MB, cold startup ≤ 25 ms, idle CPU 0%, plain throughput ≥ 65 MB/s, scrollback ≥ 550,000 lines/s. SGR throughput is 54 MB/s (range 53–66 MB/s) after replacing the C fast path with pure Goose.
 
 ### Microbenchmarks
 
