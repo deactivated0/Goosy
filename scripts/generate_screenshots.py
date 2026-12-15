@@ -4,7 +4,7 @@ import sys
 import time
 import subprocess
 
-GOOSY_BIN = "/home/pc/.local/bin/goosy"
+GOOSY_BIN = os.environ.get("GOOSY_BIN", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "goosy"))
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "screenshots")
 os.makedirs(ASSETS_DIR, exist_ok=True)
 
@@ -60,8 +60,8 @@ done
 printf "\033[0m\n\n"
 echo -e "  \033[1mProcedural Box-Drawing & Block Elements:\033[0m"
 echo -e "  \033[38;2;80;200;255m┌──────────────────────────────┬──────────────────────────────┐\033[0m"
-echo -e "  \033[38;2;80;200;255m│\033[0m  \033[1;32m✓\033[0m Single-Pixel Precision    \033[38;2;80;200;255m│\033[0m \033[1;33m⚡\033[0m Zero Allocation Event Loop\033[38;2;80;200;255m│\033[0m"
-echo -e "  \033[38;2;80;200;255m│\033[0m  \033[1;35m●\033[0m Sub-40 MB Steady RSS      \033[38;2;80;200;255m│\033[0m \033[1;34m★\033[0m Goose + Pixman C Engine    \033[38;2;80;200;255m│\033[0m"
+echo -e "  \033[38;2;80;200;255m│\033[0m  \033[1;32m✓\033[0m Single-Pixel Precision    \033[38;2;80;200;255m│\033[0m \033[1;33m⚡\033[0m Pure Goose Event Loop\033[38;2;80;200;255m│\033[0m"
+echo -e "  \033[38;2;80;200;255m│\033[0m  \033[1;35m●\033[0m Sub-40 MB Steady RSS      \033[38;2;80;200;255m│\033[0m \033[1;34m★\033[0m Pure Goose + Pixman FFI    \033[38;2;80;200;255m│\033[0m"
 echo -e "  \033[38;2;80;200;255m└──────────────────────────────┴──────────────────────────────┘\033[0m"
 echo -e "  \033[38;2;255;180;50m ▂▃▄▅▆▇█  █▇▆▅▄▃▂   ▌▍▎▏   ▏▎▍▌  ░▒▓█\033[0m"
 sleep 5
@@ -81,7 +81,7 @@ echo -e "\033[35mfn\033[0m \033[1;36mdraw_frame\033[0m(s: Screen&, cfg: Config&,
 echo -e "    \033[32mlet\033[0m pad_px = cfg.padding * scale;"
 echo -e "    \033[32mlet\033[0m cell_w = ffi::font_cell_width();"
 echo -e "    \033[32mlet\033[0m cell_h = ffi::font_cell_height();"
-echo -e "    \033[34m// Zero-drift cell composite with Pixman software bridge\033[0m"
+echo -e "    \033[34m// Pure Goose software compositor (direct Pixman FFI)\033[0m"
 echo -e "    \033[35mfor\033[0m row \033[35min\033[0m 0..s.rows {"
 echo -e "        \033[32mlet\033[0m py = title_h + pad_px + row * cell_h;"
 echo -e "        \033[35mfor\033[0m col \033[35min\033[0m 0..s.cols {"

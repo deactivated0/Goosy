@@ -191,19 +191,138 @@ fn get_hyperlink(s: Screen&, id: u32, out: u8[>..]&) -> bool {
     return true;
 }
 
-extern fn cells_scroll_up(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32) = "goosy_cells_scroll_up";
-extern fn cells_scroll_down(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32) = "goosy_cells_scroll_down";
-extern fn screen_scroll_up(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32,
-                           prompt_rows: u8[:], wrapped_rows: u8[:], dirty_rows: u8[:],
-                           fg: u32, bg: u32) = "goosy_screen_scroll_up";
-extern fn screen_push_scrollback(sb_cells: Cell[:], sb_cols: i32, dst_line: i32,
-                                 cells: Cell[:], cols: i32, row: i32,
-                                 sb_prompt: u8[:], sb_wrapped: u8[:],
-                                 prompt_rows: const u8[:], wrapped_rows: const u8[:]) = "goosy_push_scrollback";
-extern fn cells_copy(dst: Cell[:], dst_offset: i64, src: Cell[:], src_offset: i64, count: i64) = "goosy_cells_copy";
-extern fn cells_fill(cells: Cell[:], start_idx: i64, count: i64, fg: u32, bg: u32) = "goosy_cells_fill";
-extern fn cells_normalize_grid(cells: Cell[:], cols: i32, rows: i32, offset: i32,
-                               prompt_rows: u8[:], wrapped_rows: u8[:]) = "goosy_cells_normalize_grid";
+fn blank_cell_fb(fg: u32, bg: u32) -> Cell {
+    return Cell { cp: 0x20, combining: 0, fg: fg, bg: bg, attrs: 0, width: 1, flags: 0, ul_style: 0, ul_color: 0, link_id: 0 };
+}
+
+fn cells_scroll_up(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32) {
+    if cols <= 0 || count <= 0 || top < 0 || bottom < top || count > (bottom - top + 1) { return; }
+    let row_count = bottom - count + 1 - top;
+    if row_count <= 0 { return; }
+    var r: i32 = 0;
+    while r < row_count {
+        var c: i32 = 0;
+        while c < cols {
+            cells[((top + r) as i64) * cols + c] = cells[((top + count + r) as i64) * cols + c];
+            c += 1;
+        }
+        r += 1;
+    }
+}
+
+fn cells_scroll_down(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32) {
+    if cols <= 0 || count <= 0 || top < 0 || bottom < top || count > (bottom - top + 1) { return; }
+    let row_count = bottom - count + 1 - top;
+    if row_count <= 0 { return; }
+    var r: i32 = row_count - 1;
+    while r >= 0 {
+        var c: i32 = 0;
+        while c < cols {
+            cells[((top + count + r) as i64) * cols + c] = cells[((top + r) as i64) * cols + c];
+            c += 1;
+        }
+        r -= 1;
+    }
+}
+
+fn screen_scroll_up(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32,
+                    prompt_rows: u8[:], wrapped_rows: u8[:], dirty_rows: u8[:],
+                    fg: u32, bg: u32) {
+    if cols <= 0 || count <= 0 || top < 0 || bottom < top || count > (bottom - top + 1) { return; }
+    let row_count = bottom - count + 1 - top;
+    if row_count > 0 {
+        var r: i32 = 0;
+        while r < row_count {
+            var c: i32 = 0;
+            while c < cols {
+                cells[((top + r) as i64) * cols + c] = cells[((top + count + r) as i64) * cols + c];
+                c += 1;
+            }
+            if top + r < prompt_rows.len { prompt_rows[top + r] = prompt_rows[top + count + r]; }
+            if top + r < wrapped_rows.len { wrapped_rows[top + r] = wrapped_rows[top + count + r]; }
+            r += 1;
+        }
+    }
+    var d: i32 = top;
+    while d <= bottom && d < dirty_rows.len { dirty_rows[d] = 2; d += 1; }
+    let clear_top = bottom - count + 1;
+    if clear_top <= bottom {
+        let blank = blank_cell_fb(fg, bg);
+        var r: i32 = clear_top;
+        while r <= bottom {
+            var c: i32 = 0;
+            while c < cols { cells[(r as i64) * cols + c] = blank; c += 1; }
+            if r < prompt_rows.len { prompt_rows[r] = 0; }
+            if r < wrapped_rows.len { wrapped_rows[r] = 0; }
+            r += 1;
+        }
+    }
+}
+
+fn screen_push_scrollback(sb_cells: Cell[:], sb_cols: i32, dst_line: i32,
+                          cells: Cell[:], cols: i32, row: i32,
+                          sb_prompt: u8[:], sb_wrapped: u8[:],
+                          prompt_rows: const u8[:], wrapped_rows: const u8[:]) {
+    if sb_cols <= 0 || cols <= 0 { return; }
+    let dst_base = (dst_line as i64) * sb_cols;
+    let src_base = (row as i64) * cols;
+    if dst_base < 0 || dst_base + sb_cols > sb_cells.len { return; }
+    if src_base < 0 || src_base + cols > cells.len { return; }
+    let copy_cols = if cols < sb_cols { cols } else { sb_cols };
+    var c: i32 = 0;
+    while c < copy_cols { sb_cells[dst_base + c] = cells[src_base + c]; c += 1; }
+    while c < sb_cols {
+        sb_cells[dst_base + c] = Cell { cp: 0x20, combining: 0, fg: 0, bg: 0, attrs: 0, width: 1, flags: 0, ul_style: 0, ul_color: 0, link_id: 0 };
+        c += 1;
+    }
+    if dst_line < sb_prompt.len { sb_prompt[dst_line] = if row < prompt_rows.len { prompt_rows[row] } else { 0 }; }
+    if dst_line < sb_wrapped.len { sb_wrapped[dst_line] = if row < wrapped_rows.len { wrapped_rows[row] } else { 0 }; }
+}
+
+fn cells_copy(dst: Cell[:], dst_offset: i64, src: Cell[:], src_offset: i64, count: i64) {
+    if count <= 0 || dst_offset < 0 || src_offset < 0 { return; }
+    if dst_offset + count > dst.len || src_offset + count > src.len { return; }
+    var i: i64 = 0;
+    while i < count { dst[dst_offset + i] = src[src_offset + i]; i += 1; }
+}
+
+fn cells_fill(cells: Cell[:], start_idx: i64, count: i64, fg: u32, bg: u32) {
+    if count <= 0 || start_idx < 0 || start_idx + count > cells.len { return; }
+    let blank = blank_cell_fb(fg, bg);
+    var i: i64 = 0;
+    while i < count { cells[start_idx + i] = blank; i += 1; }
+}
+
+fn cells_normalize_grid(cells: Cell[:], cols: i32, rows: i32, offset: i32,
+                        prompt_rows: u8[:], wrapped_rows: u8[:]) {
+    if cols <= 0 || rows <= 1 || offset <= 0 || offset >= rows { return; }
+    let total = (rows as i64) * cols;
+    if total > cells.len { return; }
+    var tmp: Cell[>..] = [];
+    var r: i32 = 0;
+    while r < rows {
+        let phys = (offset + r) % rows;
+        var c: i32 = 0;
+        while c < cols { tmp.push(cells[(phys as i64) * cols + c]); c += 1; }
+        r += 1;
+    }
+    var i: i64 = 0;
+    while i < total { cells[i] = tmp[i]; i += 1; }
+    if prompt_rows.len >= rows {
+        var p: u8[>..] = [];
+        var k: i32 = 0;
+        while k < rows { p.push(prompt_rows[(offset + k) % rows]); k += 1; }
+        k = 0;
+        while k < rows { prompt_rows[k] = p[k]; k += 1; }
+    }
+    if wrapped_rows.len >= rows {
+        var w: u8[>..] = [];
+        var k: i32 = 0;
+        while k < rows { w.push(wrapped_rows[(offset + k) % rows]); k += 1; }
+        k = 0;
+        while k < rows { wrapped_rows[k] = w[k]; k += 1; }
+    }
+}
 
 fn push_kitty_keyboard(s: Screen&, flags: i32) {
     if s.kitty_keyboard_stack.len < 16 {

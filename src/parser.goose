@@ -687,126 +687,78 @@ fn feed_byte(p: Parser&, s: screen::Screen&, pal: colors::Palette&, b: u8) {
     }
 }
 
-extern fn cells_write_ascii(cells: screen::Cell[:], row_base: i64, cx: i32,
-                            data: const u8[:], data_pos: i64, max_count: i32,
-                            fg: u32, bg: u32, attrs: u32,
-                            ul_style: u32, ul_color: u32, link_id: u32) -> i32 = "goosy_cells_write_ascii";
-extern fn stream_fast(cells: screen::Cell[:], cols: i32, rows: i32,
-                      state: i32[:],
-                      ansi_pal: const u32[:],
-                      sb_cells: screen::Cell[:], sb_cols: i32, sb_cap: i32,
-                      sb_prompt: u8[:], sb_wrapped: u8[:],
-                      prompt_rows: u8[:], wrapped_rows: u8[:],
-                      sb_ids: i64[:], live_ids: i64[:],
-                      id_state: i64[:],
-                      data: const u8[:], pos: i64) -> i64 = "goosy_stream_fast";
-
 fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const u8[:]) {
     var i: i64 = 0;
     let n = data.len;
     while i < n {
-        // Fast-path: chunk consecutive printable ASCII, newlines, and inline SGR in ST_GROUND
+        // Fast-path: printable ASCII, CR and LF in the ground state.
         if p.state == ST_GROUND && p.utf8_dec.expected == 0 && !screen::sel_overlaps_live(s) {
-            let eff_sb_cap = if s.alt_screen { 0 } else { s.sb_cap_lines };
-            if eff_sb_cap > 0 && s.sb_cells.len < (eff_sb_cap as i64) * s.sb_cols {
-                let max_cells = (eff_sb_cap as i64) * s.sb_cols;
-                let b = screen::blank_cell(s);
-                while s.sb_cells.len < max_cells { s.sb_cells.push(b); }
-                while s.sb_prompt_rows.len < eff_sb_cap { s.sb_prompt_rows.push(0); }
-                while s.sb_wrapped_rows.len < eff_sb_cap { s.sb_wrapped_rows.push(0); }
-            }
-            if eff_sb_cap > 0 && s.sb_line_ids.len < eff_sb_cap {
-                while s.sb_line_ids.len < eff_sb_cap { s.sb_line_ids.push(0); }
-            }
-
-            var id_state: i64[1] = [s.next_line_id];
-            var stream_state: i32[20] = [
-                s.cx,
-                s.cy,
-                s.grid_offset,
-                if s.wrap_pending { 1 } else { 0 },
-                s.sb_head,
-                s.sb_count,
-                s.scroll_top,
-                s.scroll_bottom,
-                if s.autowrap { 1 } else { 0 },
-                s.cur_fg as i32,
-                s.cur_bg as i32,
-                s.cur_attrs,
-                s.cur_ul_style,
-                s.cur_ul_color as i32,
-                pal.fg as i32,
-                pal.bg as i32,
-                s.cur_link_id as i32,
-                p.last_char as i32,
-                0,
-                0,
-            ];
-            let consumed = stream_fast(s.cells[..], s.cols, s.rows,
-                                       stream_state[..],
-                                       pal.ansi[..],
-                                       s.sb_cells[..], s.sb_cols, eff_sb_cap,
-                                       s.sb_prompt_rows[..], s.sb_wrapped_rows[..],
-                                       s.prompt_rows[..], s.wrapped_rows[..],
-                                       s.sb_line_ids[..], s.live_line_ids[..],
-                                       id_state[..],
-                                       data, i);
-            if consumed > 0 {
-                s.next_line_id = id_state[0];
-                s.cx = stream_state[0];
-                s.cy = stream_state[1];
-                s.grid_offset = stream_state[2];
-                s.wrap_pending = (stream_state[3] != 0);
-                s.sb_head = stream_state[4];
-                s.sb_count = stream_state[5];
-                s.cur_fg = stream_state[9] as u32;
-                s.cur_bg = stream_state[10] as u32;
-                s.cur_attrs = stream_state[11] as u16;
-                s.cur_ul_style = stream_state[12] as u8;
-                s.cur_ul_color = stream_state[13] as u32;
-                p.last_char = stream_state[17] as u32;
-                let pushed = stream_state[18];
-                let dropped = stream_state[19];
-                s.sel_cache_valid = false;
-                if s.alt_screen {
-                    s.full_redraw_frames = 2;
-                } else {
-                    if pushed > 0 && s.live_ids_reordered { s.sb_ids_monotonic = false; }
-                    if dropped > 0 { screen::on_sb_lines_dropped(s, dropped); }
-                    if pushed > 0 && s.view_offset > 0 {
-                        s.view_offset += pushed;
-                        if s.view_offset > s.sb_count { s.view_offset = s.sb_count; }
-                    }
-                    if s.view_offset == 0 || s.view_offset < s.rows || dropped > 0 {
-                        s.full_redraw_frames = 2;
-                    }
+            let start_i = i;
+            var cur_live = s.cy;
+            var cur_pr = screen::phys_row(s, s.cy);
+            var cur_base = (cur_pr as i64) * s.cols;
+            var row_marked = false;
+            while i < n {
+                let b = data[i];
+                if b == 0x0D {
+                    s.cx = 0;
+                    s.wrap_pending = false;
+                    i += 1;
+                    continue;
                 }
-                i += consumed;
-                continue;
+                if b == 0x0A {
+                    screen::linefeed(s);
+                    i += 1;
+                    cur_live = s.cy;
+                    cur_pr = screen::phys_row(s, s.cy);
+                    cur_base = (cur_pr as i64) * s.cols;
+                    row_marked = false;
+                    continue;
+                }
+                if b >= 0x20 && b < 0x7F {
+                    if s.wrap_pending {
+                        s.wrap_pending = false;
+                        if s.autowrap {
+                            if cur_pr >= 0 && cur_pr < s.wrapped_rows.len { s.wrapped_rows[cur_pr] = 1; }
+                            s.cx = 0;
+                            screen::linefeed(s);
+                            cur_live = s.cy;
+                            cur_pr = screen::phys_row(s, s.cy);
+                            cur_base = (cur_pr as i64) * s.cols;
+                            row_marked = false;
+                        }
+                    }
+                    let idx = cur_base + s.cx;
+                    let old_cell = s.cells[idx];
+                    if old_cell.flags != 0 || old_cell.width == 2 {
+                        screen::clean_wide_boundary(s, cur_base, s.cx);
+                    }
+                    s.cells[idx] = screen::Cell {
+                        cp: b as u32, combining: 0, fg: s.cur_fg, bg: s.cur_bg,
+                        attrs: s.cur_attrs, width: 1, flags: 0,
+                        ul_style: s.cur_ul_style, ul_color: s.cur_ul_color, link_id: s.cur_link_id,
+                    };
+                    if !row_marked {
+                        let vis_r = if s.alt_screen || s.view_offset == 0 { s.cy } else { s.cy + s.view_offset };
+                        if vis_r >= 0 && vis_r < s.rows && vis_r < s.dirty_rows.len {
+                            s.dirty_rows[vis_r] = 2;
+                            s.sel_cache_valid = false;
+                        }
+                        row_marked = true;
+                    }
+                    p.last_char = b as u32;
+                    if s.cx + 1 >= s.cols {
+                        s.cx = s.cols - 1;
+                        if s.autowrap { s.wrap_pending = true; }
+                    } else {
+                        s.cx += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                break;
             }
-        }
-
-        // Fast-path: SGR ANSI sequence \033[...m in ST_GROUND
-        if p.state == ST_GROUND && p.utf8_dec.expected == 0 && data[i] == 0x1B && i + 2 < n && data[i + 1] == '[' {
-            var sgr_state: u32[7] = [
-                s.cur_fg,
-                s.cur_bg,
-                s.cur_attrs,
-                s.cur_ul_style,
-                s.cur_ul_color,
-                pal.fg,
-                pal.bg,
-            ];
-            let consumed = ffi::fast_sgr(data, i, sgr_state[..], pal.ansi[..]);
-            if consumed > 0 {
-                s.cur_fg = sgr_state[0];
-                s.cur_bg = sgr_state[1];
-                s.cur_attrs = sgr_state[2] as u16;
-                s.cur_ul_style = sgr_state[3] as u8;
-                s.cur_ul_color = sgr_state[4];
-                i += consumed;
-                continue;
-            }
+            if i > start_i { continue; }
         }
 
         // Fast-path for CRLF (\r\n) and LF (\n) in ST_GROUND
