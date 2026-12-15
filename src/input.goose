@@ -100,11 +100,17 @@ fn check_shortcut(keysym: i32, mods: i32) -> i32 {
         if keysym == '0' || keysym == XKB_KP_0                         { return ACT_FONT_RST; }
     }
     if shift && !ctrl && !alt {
-        if keysym == XKB_Page_Up   { return ACT_SCROLL_UP; }
-        if keysym == XKB_Page_Down { return ACT_SCROLL_DN; }
+        if keysym == XKB_Page_Up   || keysym == XKB_KP_Page_Up   { return ACT_SCROLL_UP; }
+        if keysym == XKB_Page_Down || keysym == XKB_KP_Page_Down { return ACT_SCROLL_DN; }
         if keysym == XKB_Insert    { return ACT_PASTE_PRIMARY; }
     }
     return ACT_NONE;
+}
+
+fn is_modifier_key(keysym: i32) -> bool {
+    return (keysym >= 0xFFE1 && keysym <= 0xFFEE) ||
+           keysym == 0xFE03 || keysym == 0xFE11 || keysym == 0xFE12 ||
+           keysym == 0xFF7F || keysym == 0xFF14;
 }
 
 fn xterm_mod_param(mods: i32) -> i32 {

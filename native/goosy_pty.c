@@ -1097,12 +1097,45 @@ static inline void clear_cells_row(goosy_cell_t *row_cells, int32_t cols, goosy_
     }
 }
 
+static inline void stream_push_sb_row(goosy_cells_slice_t cells, int32_t cols,
+                                      int32_t phys_top,
+                                      goosy_cells_slice_t sb_cells, int32_t sb_cols, int32_t sb_cap,
+                                      int32_t *sb_head, int32_t *sb_count, int32_t *sb_dropped,
+                                      goosy_bytes_t sb_prompt, goosy_bytes_t sb_wrapped,
+                                      goosy_bytes_t prompt_rows, goosy_bytes_t wrapped_rows,
+                                      goosy_i64_slice_t sb_ids, goosy_i64_slice_t live_ids) {
+    if (sb_cap <= 0 || !sb_cells.data) return;
+    int32_t dst_line = (*sb_head + *sb_count) % sb_cap;
+    if (*sb_count == sb_cap) {
+        *sb_head = (*sb_head + 1) % sb_cap;
+        (*sb_dropped)++;
+    } else {
+        (*sb_count)++;
+    }
+    int64_t dst_idx = (int64_t)dst_line * sb_cols;
+    int64_t src_idx = (int64_t)phys_top * cols;
+    if (dst_idx + sb_cols <= sb_cells.len && src_idx + cols <= cells.len) {
+        int32_t copy_c = cols < sb_cols ? cols : sb_cols;
+        memcpy((goosy_cell_t *)sb_cells.data + dst_idx,
+               (goosy_cell_t *)cells.data + src_idx,
+               (size_t)copy_c * sizeof(goosy_cell_t));
+    }
+    if (sb_prompt.data && dst_line < sb_prompt.len && prompt_rows.data && phys_top < prompt_rows.len)
+        sb_prompt.data[dst_line] = prompt_rows.data[phys_top];
+    if (sb_wrapped.data && dst_line < sb_wrapped.len && wrapped_rows.data && phys_top < wrapped_rows.len)
+        sb_wrapped.data[dst_line] = wrapped_rows.data[phys_top];
+    if (sb_ids.data && dst_line < sb_ids.len && live_ids.data && phys_top < live_ids.len)
+        sb_ids.data[dst_line] = live_ids.data[phys_top];
+}
+
 int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
                           goosy_i32_slice_t state,
                           goosy_const_u32_slice_t ansi_pal,
                           goosy_cells_slice_t sb_cells, int32_t sb_cols, int32_t sb_cap,
                           goosy_bytes_t sb_prompt, goosy_bytes_t sb_wrapped,
                           goosy_bytes_t prompt_rows, goosy_bytes_t wrapped_rows,
+                          goosy_i64_slice_t sb_ids, goosy_i64_slice_t live_ids,
+                          goosy_i64_slice_t id_state,
                           goosy_const_bytes_t data, int64_t pos) {
     if (!cells.data || cols <= 0 || rows <= 0 || !state.data || state.len < 17 ||
         !data.data || pos < 0 || pos >= data.len) {
@@ -1115,6 +1148,9 @@ int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
     bool wrap_pend = (state.data[3] != 0);
     int32_t sb_head = state.data[4];
     int32_t sb_count = state.data[5];
+    int32_t sb_pushed = 0;
+    int32_t sb_dropped = 0;
+    int64_t next_id = (id_state.data && id_state.len >= 1) ? id_state.data[0] : 1;
     int32_t scroll_top = state.data[6];
     int32_t scroll_bottom = state.data[7];
     bool autowrap = (state.data[8] != 0);
@@ -1184,26 +1220,13 @@ int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
                     if (cy == scroll_bottom) {
                         if (scroll_top == 0 && scroll_bottom == rows - 1) {
                             int32_t phys_top = grid_off;
-                            if (sb_cap > 0 && sb_cells.data) {
-                                int32_t dst_line = (sb_head + sb_count) % sb_cap;
-                                if (sb_count == sb_cap) {
-                                    sb_head = (sb_head + 1) % sb_cap;
-                                } else {
-                                    sb_count++;
-                                }
-                                int64_t dst_idx = (int64_t)dst_line * sb_cols;
-                                int64_t src_idx = (int64_t)phys_top * cols;
-                                if (dst_idx + sb_cols <= sb_cells.len && src_idx + cols <= cells.len) {
-                                    int32_t copy_c = cols < sb_cols ? cols : sb_cols;
-                                    memcpy((goosy_cell_t *)sb_cells.data + dst_idx,
-                                           (goosy_cell_t *)cells.data + src_idx,
-                                           (size_t)copy_c * sizeof(goosy_cell_t));
-                                }
-                                if (sb_prompt.data && dst_line < sb_prompt.len && prompt_rows.data && phys_top < prompt_rows.len)
-                                    sb_prompt.data[dst_line] = prompt_rows.data[phys_top];
-                                if (sb_wrapped.data && dst_line < sb_wrapped.len && wrapped_rows.data && phys_top < wrapped_rows.len)
-                                    sb_wrapped.data[dst_line] = wrapped_rows.data[phys_top];
-                            }
+                            stream_push_sb_row(cells, cols, phys_top,
+                                               sb_cells, sb_cols, sb_cap,
+                                               &sb_head, &sb_count, &sb_dropped,
+                                               sb_prompt, sb_wrapped,
+                                               prompt_rows, wrapped_rows,
+                                               sb_ids, live_ids);
+                            sb_pushed++;
                             grid_off = (grid_off + 1) % rows;
                             int64_t clear_base = (int64_t)phys_top * cols;
                             if (clear_base + cols <= cells.len) {
@@ -1211,6 +1234,7 @@ int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
                             }
                             if (prompt_rows.data && phys_top < prompt_rows.len) prompt_rows.data[phys_top] = 0;
                             if (wrapped_rows.data && phys_top < wrapped_rows.len) wrapped_rows.data[phys_top] = 0;
+                            if (live_ids.data && phys_top < live_ids.len) live_ids.data[phys_top] = next_id++;
                         } else {
                             break;
                         }
@@ -1251,26 +1275,13 @@ int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
                 if (cy == scroll_bottom) {
                     if (scroll_top == 0 && scroll_bottom == rows - 1) {
                         int32_t phys_top = grid_off;
-                        if (sb_cap > 0 && sb_cells.data) {
-                            int32_t dst_line = (sb_head + sb_count) % sb_cap;
-                            if (sb_count == sb_cap) {
-                                sb_head = (sb_head + 1) % sb_cap;
-                            } else {
-                                sb_count++;
-                            }
-                            int64_t dst_idx = (int64_t)dst_line * sb_cols;
-                            int64_t src_idx = (int64_t)phys_top * cols;
-                            if (dst_idx + sb_cols <= sb_cells.len && src_idx + cols <= cells.len) {
-                                int32_t copy_c = cols < sb_cols ? cols : sb_cols;
-                                memcpy((goosy_cell_t *)sb_cells.data + dst_idx,
-                                       (goosy_cell_t *)cells.data + src_idx,
-                                       (size_t)copy_c * sizeof(goosy_cell_t));
-                            }
-                            if (sb_prompt.data && dst_line < sb_prompt.len && prompt_rows.data && phys_top < prompt_rows.len)
-                                sb_prompt.data[dst_line] = prompt_rows.data[phys_top];
-                            if (sb_wrapped.data && dst_line < sb_wrapped.len && wrapped_rows.data && phys_top < wrapped_rows.len)
-                                sb_wrapped.data[dst_line] = wrapped_rows.data[phys_top];
-                        }
+                        stream_push_sb_row(cells, cols, phys_top,
+                                           sb_cells, sb_cols, sb_cap,
+                                           &sb_head, &sb_count, &sb_dropped,
+                                           sb_prompt, sb_wrapped,
+                                           prompt_rows, wrapped_rows,
+                                           sb_ids, live_ids);
+                        sb_pushed++;
                         grid_off = (grid_off + 1) % rows;
                         int64_t clear_base = (int64_t)phys_top * cols;
                         if (clear_base + cols <= cells.len) {
@@ -1278,6 +1289,7 @@ int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
                         }
                         if (prompt_rows.data && phys_top < prompt_rows.len) prompt_rows.data[phys_top] = 0;
                         if (wrapped_rows.data && phys_top < wrapped_rows.len) wrapped_rows.data[phys_top] = 0;
+                        if (live_ids.data && phys_top < live_ids.len) live_ids.data[phys_top] = next_id++;
                     } else {
                         break;
                     }
@@ -1299,26 +1311,13 @@ int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
             if (cy == scroll_bottom) {
                 if (scroll_top == 0 && scroll_bottom == rows - 1) {
                     int32_t phys_top = grid_off;
-                    if (sb_cap > 0 && sb_cells.data) {
-                        int32_t dst_line = (sb_head + sb_count) % sb_cap;
-                        if (sb_count == sb_cap) {
-                            sb_head = (sb_head + 1) % sb_cap;
-                        } else {
-                            sb_count++;
-                        }
-                        int64_t dst_idx = (int64_t)dst_line * sb_cols;
-                        int64_t src_idx = (int64_t)phys_top * cols;
-                        if (dst_idx + sb_cols <= sb_cells.len && src_idx + cols <= cells.len) {
-                            int32_t copy_c = cols < sb_cols ? cols : sb_cols;
-                            memcpy((goosy_cell_t *)sb_cells.data + dst_idx,
-                                   (goosy_cell_t *)cells.data + src_idx,
-                                   (size_t)copy_c * sizeof(goosy_cell_t));
-                        }
-                        if (sb_prompt.data && dst_line < sb_prompt.len && prompt_rows.data && phys_top < prompt_rows.len)
-                            sb_prompt.data[dst_line] = prompt_rows.data[phys_top];
-                        if (sb_wrapped.data && dst_line < sb_wrapped.len && wrapped_rows.data && phys_top < wrapped_rows.len)
-                            sb_wrapped.data[dst_line] = wrapped_rows.data[phys_top];
-                    }
+                    stream_push_sb_row(cells, cols, phys_top,
+                                       sb_cells, sb_cols, sb_cap,
+                                       &sb_head, &sb_count, &sb_dropped,
+                                       sb_prompt, sb_wrapped,
+                                       prompt_rows, wrapped_rows,
+                                       sb_ids, live_ids);
+                    sb_pushed++;
                     grid_off = (grid_off + 1) % rows;
                     int64_t clear_base = (int64_t)phys_top * cols;
                     if (clear_base + cols <= cells.len) {
@@ -1326,6 +1325,7 @@ int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
                     }
                     if (prompt_rows.data && phys_top < prompt_rows.len) prompt_rows.data[phys_top] = 0;
                     if (wrapped_rows.data && phys_top < wrapped_rows.len) wrapped_rows.data[phys_top] = 0;
+                    if (live_ids.data && phys_top < live_ids.len) live_ids.data[phys_top] = next_id++;
                 } else {
                     break;
                 }
@@ -1354,6 +1354,13 @@ int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
     state.data[13] = (int32_t)tmpl.ul_color;
     if (state.len >= 18) {
         state.data[17] = (int32_t)last_char;
+    }
+    if (state.len >= 20) {
+        state.data[18] = sb_pushed;
+        state.data[19] = sb_dropped;
+    }
+    if (id_state.data && id_state.len >= 1) {
+        id_state.data[0] = next_id;
     }
 
     return i - pos;

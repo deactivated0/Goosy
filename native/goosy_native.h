@@ -37,6 +37,11 @@ typedef struct {
 } goosy_i32_slice_t;
 
 typedef struct {
+    int64_t *data;
+    int64_t  len;
+} goosy_i64_slice_t;
+
+typedef struct {
     const uint32_t *data;
     int64_t        len;
 } goosy_const_u32_slice_t;
@@ -85,6 +90,8 @@ int64_t goosy_stream_fast(goosy_cells_slice_t cells, int32_t cols, int32_t rows,
                           goosy_cells_slice_t sb_cells, int32_t sb_cols, int32_t sb_cap,
                           goosy_bytes_t sb_prompt, goosy_bytes_t sb_wrapped,
                           goosy_bytes_t prompt_rows, goosy_bytes_t wrapped_rows,
+                          goosy_i64_slice_t sb_ids, goosy_i64_slice_t live_ids,
+                          goosy_i64_slice_t id_state,
                           goosy_const_bytes_t data, int64_t pos);
 
 /* -------------------------------------------------------------------------

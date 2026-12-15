@@ -524,8 +524,23 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial,
 }
 static void ptr_axis(void *data, struct wl_pointer *p, uint32_t time_ms, uint32_t axis, wl_fixed_t value) {
     (void)data; (void)p; (void)time_ms;
-    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
-        push_ev3(GOOSY_EV_POINTER_AXIS, wl_fixed_to_int(value), goosy_xkb_current_mods(), 0);
+    static wl_fixed_t s_axis_accum = 0;
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL && value != 0) {
+        int32_t d = wl_fixed_to_int(value);
+        if (d != 0) {
+            s_axis_accum = 0;
+            push_ev3(GOOSY_EV_POINTER_AXIS, d, goosy_xkb_current_mods(), 0);
+        } else {
+            if ((s_axis_accum > 0 && value < 0) || (s_axis_accum < 0 && value > 0)) {
+                s_axis_accum = 0;
+            }
+            s_axis_accum += value;
+            int32_t step = wl_fixed_to_int(s_axis_accum);
+            if (step != 0) {
+                s_axis_accum -= wl_fixed_from_int(step);
+                push_ev3(GOOSY_EV_POINTER_AXIS, step, goosy_xkb_current_mods(), 0);
+            }
+        }
     }
 }
 static void ptr_frame(void *data, struct wl_pointer *p) { (void)data; (void)p; }
