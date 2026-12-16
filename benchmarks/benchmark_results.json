@@ -49,22 +49,16 @@
       }
     },
     "goosy_2_0_optimized": {
-      "plain_ascii_mbs_median": 500.0,
+      "pass": 3,
+      "plain_ascii_mbs_median": 625.0,
       "plain_ascii_mbs_range": [
-        416.0,
-        555.0
+        477.0,
+        661.0
       ],
-      "sgr_truecolor_mbs_median": 217.0,
-      "sgr_truecolor_mbs_range": [
-        200.0,
-        238.0
-      ],
-      "scroll_lines_per_sec_median": 16666666.67,
-      "scroll_lines_per_sec_range": [
-        12500000.0,
-        16666666.67
-      ],
-      "method": "10 runs pinned to one CPU core, host load average ~3; 5 MB in-repo engine stream; SGR payload is actually 6.0 MB per 5 MB label (~261 MB/s actual payload)"
+      "sgr_truecolor_mbs_median": 208.0,
+      "sgr_truecolor_mbs_actual_payload": 250.0,
+      "scroll_lines_per_sec_median": 25000000.0,
+      "method": "Final optimization pass 3: 5 MB in-repo engine stream and 50k scrollback lines. 625 MB/s from the final scripts/test.sh run; pinned core-3 clean runs 645-661 MB/s, noisy runs ~477 MB/s. SGR payload is 6.0 MB per 5 MB label (~250 MB/s actual payload). In-memory engine measure, not end-to-end rendering."
     },
     "goosy_2_0_baseline": {
       "plain_ascii_mbs": 73.0,
@@ -88,68 +82,60 @@
     }
   },
   "goosy_2_0": {
-    "version": "2.0.0 (optimized pass 2)",
-    "implementation": "100% pure Goose with direct system-library FFI; lazy HarfBuzz FFI; pure Goose software renderer",
-    "binary_size_bytes": 600184,
-    "binary_size_mb": 0.57238,
+    "version": "2.0.0 (optimized pass 3)",
+    "implementation": "100% pure Goose with direct system-library FFI; embedded JetBrains Mono ASCII glyph tables for the default font path; pure Goose software renderer",
+    "binary_size_bytes": 272504,
+    "binary_size_mb": 0.2599,
     "startup": {
-      "runs": 30,
-      "cold_ms": 3.065,
-      "p95_ms": 3.738,
-      "min_ms": 2.926,
-      "max_ms": 5.488,
-      "method": "strace execve -> first Wayland sendmsg on labwc, timeout 0.25 s per run, load average ~3"
+      "median_ms": 2.93,
+      "cold_ms": 2.87,
+      "best_ms": 2.82,
+      "method": "strace execve -> first Wayland sendmsg on labwc"
     },
     "idle": {
-      "rss_mb": 10.902,
-      "pss_mb": 4.681,
+      "rss_mb": 5.855,
+      "pss_mb": 2.307,
       "cpu_ticks": 0,
+      "threads": 1,
       "rss_kb_range": [
-        11164,
-        11164
+        5996,
+        5996
       ],
       "pss_kb_range": [
-        4793,
-        4793
+        2362,
+        2362
       ],
       "cpu_ticks_5s_range": [
         0,
         0
       ],
       "context_switches_during_5s": 0,
-      "method": "1 s settle, /proc/PID/status + smaps_rollup, /proc/PID/stat over 5 s"
+      "method": "1 s settle, /proc/PID/status + smaps_rollup, /proc/PID/stat over 5 s; only libc is mapped at idle (FreeType, HarfBuzz, fontconfig, glib, libpng and libm are not mapped)"
     },
     "microbenchmarks": {
-      "plain_ascii_mbs": 500.0,
-      "sgr_truecolor_mbs": 217.0,
-      "scroll_lines_per_sec": 16666666.67,
-      "method": "10 runs pinned to one CPU core, host load average ~3; 5 MB in-memory stream, 50k scrollback lines; SGR payload is 6.0 MB per 5 MB label (~261 MB/s actual)",
+      "plain_ascii_mbs": 625.0,
+      "sgr_truecolor_mbs": 208.0,
+      "sgr_truecolor_mbs_actual_payload": 250.0,
+      "scroll_lines_per_sec": 25000000.0,
+      "method": "Final pass 3: 5 MB in-memory stream and 50k scrollback lines; 625 MB/s from scripts/test.sh, pinned clean runs 645-661 MB/s, noisy runs ~477 MB/s; SGR payload is 6.0 MB per 5 MB label (~250 MB/s actual)",
       "observed_ranges": {
         "plain_ascii_mbs": [
-          416.0,
-          555.0
-        ],
-        "sgr_truecolor_mbs": [
-          200.0,
-          238.0
-        ],
-        "scroll_lines_per_sec": [
-          12500000.0,
-          16666666.67
+          477.0,
+          661.0
         ]
       }
     },
     "targets": {
-      "startup_2ms": false,
+      "startup_1_5ms": false,
       "idle_rss_5mb": false,
       "idle_pss_2mb": false,
-      "binary_250kb": false,
-      "throughput_250mbs_plain": true,
+      "binary_300kb": true,
+      "throughput_500mbs_plain": true,
       "throughput_250mbs_sgr_label": false,
-      "throughput_250mbs_sgr_actual_payload": true,
+      "throughput_250mbs_sgr_actual_payload": false,
       "idle_cpu_zero_wakeups": true
     },
-    "notes": "Optimized pass 2 build (-O2, 600,184 B; -Os variant 448,640 B). Plain throughput and actual-payload SGR meet >=250 MB/s; SGR 5 MB label is 217 MB/s. Binary, startup, RSS and PSS targets are not met. Host load ~3 during measurements. Foot/Alacritty/Kitty/Konsole are not installed."
+    "notes": "Final optimization pass 3 build (Clang -Oz via scripts/cc-wrapper.sh, 272,504 B; only libc linked). Binary <=300 KiB, plain throughput >=500 MB/s and zero idle wakeups targets are met. Startup <=1.5 ms, idle RSS <=5 MB and idle PSS <=2 MB targets are not met. SGR is 208 MB/s on the 5 MB label (~250 MB/s actual payload, just below the 250 MB/s target). Throughput is the in-memory engine benchmark, not end-to-end rendering. Foot/Alacritty/Kitty/Konsole are not installed."
   },
   "terminals": [
     {

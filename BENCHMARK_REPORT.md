@@ -10,7 +10,7 @@ No numbers are estimated or fabricated.
 - **RAM:** 24 GB
 - **Display Server:** Native Wayland (`wayland-0`), labwc 0.20.3
 - **GPU:** AMD Radeon RX 590 FATBOY 8GB (RADV Vulkan / OpenGL ES)
-- **Compiler:** Goose v2026.4, GCC (`-O2` + loop/SLP vectorization, `-march=native -fno-plt`, dynamic-list exports, stripped)
+- **Compiler:** Goose v2026.4; final pass uses Clang `-Oz` through `scripts/cc-wrapper.sh` (`goose build -O0`, `--as-needed`, `--gc-sections`, dynamic-list exports, stripped, only libc linked). Pass 2 used GCC `-O2`.
 - **Date:** 2026-12-16
 
 ## Measurement Methods
@@ -25,6 +25,54 @@ No numbers are estimated or fabricated.
   10 runs pinned to one CPU core. This is an in-memory parser/renderer measure, not
   end-to-end PTY streaming. The SGR benchmark label is 5 MB, but its payload is 6.0 MB
   per pass.
+
+---
+
+## Optimization Pass 3 — Final Extreme Pass (2026-12-16)
+
+Measured on the same host (AMD Ryzen 5 3600, Artix Linux, labwc).
+The previous pass (commit `15ac4f3`) measured 600,184 B, 3.07 ms startup,
+~10.9 MB RSS, ~4.7 MB PSS, 500 MB/s plain, 217 MB/s SGR label and 16.67M lines/s
+scrollback.
+
+| Metric | Pass 2 (`15ac4f3`) | Final pass 3 | Target | Status |
+|:---|:---:|:---:|:---:|:---:|
+| Binary size | 600,184 B | **272,504 B (266 KiB)** | ≤300 KiB | **Met** |
+| Startup (strace median / best) | 3.065 ms | **2.93 ms / 2.82 ms** | ≤1.5 ms | Not met |
+| Idle RSS | 11,164 kB (~10.9 MiB) | **5,996 kB (~5.9 MiB)** | ≤5 MB | Not met |
+| Idle PSS | 4,793 kB (~4.7 MiB) | **2,362 kB (~2.3 MiB)** | ≤2 MB | Not met |
+| Idle CPU / wakeups | 0 ticks / 5 s | **0 ticks / 5 s, 0 ctx switches, 1 thread** | 0% | **Met** |
+| Plain throughput | 500 MB/s | **625 MB/s** (pinned clean 645–661; noisy ~477) | ≥500 MB/s | **Met** |
+| SGR throughput | 217 MB/s label | **208 MB/s label** (~250 MB/s actual payload) | ≥250 MB/s actual | Just below |
+| Scrollback | 16.67M lines/s | **25M lines/s** | — | Improved |
+
+### Optimizations applied
+- **Embedded ASCII glyphs:** JetBrains Mono Regular/Bold/Italic ASCII glyph
+  tables (10pt, 96 dpi) are embedded in `src/font.goose` for the default font path.
+  Non-ASCII text, other sizes or families, emoji and ligatures still load
+  FreeType/HarfBuzz lazily. At idle only libc is mapped; FreeType, HarfBuzz,
+  fontconfig, glib, libpng and libm are not mapped.
+- **16-byte screen cells:** `PCell` is packed from 20 to 16 bytes. Rare combining,
+  underline-color and link data go into interned side tables.
+- **Window and memory:** one shm buffer, built-in cursor, resizable config read,
+  `malloc_trim` after resize/free.
+- **Parser:** BCE and direct-store fast paths kept.
+- **Build:** `scripts/build.sh` now uses `goose build -O0 --cc scripts/cc-wrapper.sh`.
+  The wrapper compiles with Clang `-Oz`, `--as-needed` before inputs, `--gc-sections`,
+  no build-id and stripping. The binary links only `libc.so.6`.
+- **Correctness:** `./scripts/test.sh` passes engine, compatibility, security/fuzz
+  and benchmark tests after the changes.
+
+### Remaining gaps
+- **Startup ≤1.5 ms:** measured floor is ~2.9 ms. The Goose runtime maps its
+  data stacks before `main`, then libffi/Wayland loading, config and font metrics
+  run before the first `sendmsg`. `--stack-reserve 64K` did not reduce it.
+- **RSS ≤5 MB / PSS ≤2 MB:** idle footprint is dominated by the shm buffer
+  (~2,560 kB RSS / ~1,280 kB PSS), libc, Goose heap and libxkbcommon.
+- **Throughput scope:** the number is the in-repo in-memory engine benchmark, not
+  end-to-end PTY/rendering throughput.
+- **SGR:** 208 MB/s on the 5 MB label is ~250 MB/s actual payload, just below the
+  250 MB/s target.
 
 ---
 
@@ -99,7 +147,7 @@ kept because it gives the best throughput.
 
 | Terminal Emulator | Backend Type | Binary Size | Startup | Idle RSS | Idle PSS | Idle CPU (2 s) | Throughput |
 |:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Goosy 2.0 (pure Goose, optimized)** | Pure Goose / wl_shm software | **586 KiB** | **3.07 ms**¹ | **~10.9 MB** | **~4.7 MB** | **0 ticks** | **500 MB/s**² |
+| **Goosy 2.0 (pure Goose, optimized)** | Pure Goose / wl_shm software | **266 KiB** | **2.93 ms**¹ | **~5.9 MB** | **~2.3 MB** | **0 ticks** | **625 MB/s**² |
 | Goosy 0.2 (Pixman) | C99 + Pixman (wl_shm) | 0.39 MB | 31.7 ms³ | 32.2 MB (18.6 quiet) | 21.4 MB | 0 ticks | 55.6 MB/s⁴ |
 | Goosy 0.2 (OpenGL) | C99 + EGL/GLES | 0.39 MB | 113.8 ms³ | 81.1 MB | 67.1 MB | 0 ticks | 56.8 MB/s⁴ |
 | Goosy 0.2 (Vulkan) | C99 + Vulkan | 0.39 MB | 63.7 ms³ | 42.1 MB | 27.5 MB | 0 ticks | 52.1 MB/s⁴ |
@@ -108,9 +156,11 @@ kept because it gives the best throughput.
 | Kitty | Python + C + OpenGL | 0.10 MB* | 314.2 ms³ | 124.7 MB | 104.7 MB | 0 ticks | 80.1 MB/s⁴ |
 | Konsole | C++ / Qt6 | 0.05 MB* | 289.3 ms³ | 100.1 MB | 69.7 MB | 0 ticks | 27.0 MB/s⁴ |
 
-¹ Goosy 2.0 startup is strace `execve` → first Wayland `sendmsg` (30-run median, p95 3.74 ms).
-² Goosy 2.0 plain throughput is the 5 MB in-repo engine benchmark (10-run median 500 MB/s,
-range 416–555 MB/s); SGR is 217 MB/s on the 5 MB label (~261 MB/s actual 6.0 MB payload).
+¹ Goosy 2.0 startup is strace `execve` → first Wayland `sendmsg` (median 2.93 ms, best 2.82 ms).
+² Goosy 2.0 plain throughput is the 5 MB in-repo engine benchmark (625 MB/s in the final
+test suite run; pinned clean runs 645–661 MB/s, noisy runs ~477 MB/s); SGR is 208 MB/s
+on the 5 MB label (~250 MB/s actual 6.0 MB payload). This is in-memory engine throughput,
+not end-to-end rendering.
 ³ Historical median of 5 cold runs spawning `true`; different method.
 ⁴ Historical 10 MB verified end-to-end streaming with `\033[c` drain synchronization.
 \* Kitty and Konsole binary sizes are launcher stubs; their runtime libraries are much larger.
@@ -122,19 +172,19 @@ range 416–555 MB/s); SGR is 217 MB/s on the 5 MB label (~261 MB/s actual 6.0 M
 | Metric | Goosy 0.2 (Pixman, C bridge) | Goosy 2.0 (pure Goose, optimized) | Change |
 |:---|:---:|:---:|:---|
 | Implementation | Goose + C99 bridge | 100% pure Goose + direct FFI | `native/` removed |
-| Binary size | ~390 KB | **600,184 B** (`-O2`; `-Os` 448,640 B) | larger |
-| Startup | 31.7 ms³ | **3.07 ms**¹ (p95 3.74) | different method |
-| Idle RSS | 32.2 MB (18.6 quiet) | **~10.9 MB** | −21.3 MB |
-| Idle PSS | 21.4 MB | **~4.7 MB** | −16.7 MB |
+| Binary size | ~390 KB | **272,504 B (266 KiB)** | smaller |
+| Startup | 31.7 ms³ | **2.93 ms**¹ (best 2.82) | different method |
+| Idle RSS | 32.2 MB (18.6 quiet) | **~5.9 MB** | −26.3 MB |
+| Idle PSS | 21.4 MB | **~2.3 MB** | −19.1 MB |
 | Idle CPU (5 s) | 0 ticks | **0 ticks, 0 ctx switches** | unchanged |
-| Plain throughput | 54.0 MB/s | **500 MB/s** (416–555) | ~9.3× |
-| SGR throughput | 104.0 MB/s | **217 MB/s label** (~261 MB/s actual payload) | ~2.1× label |
-| Scrollback | 438,596 lines/s | **16.67M lines/s** (12.5–16.67M) | ~38× |
+| Plain throughput | 54.0 MB/s | **625 MB/s** (645–661 pinned clean) | ~11.6× |
+| SGR throughput | 104.0 MB/s | **208 MB/s label** (~250 MB/s actual payload) | ~2.0× label |
+| Scrollback | 438,596 lines/s | **25M lines/s** | ~57× |
 
 Startup methods differ, so the startup change is not a same-method speedup claim.
-The ≤250 KiB binary, ≤2 ms startup, ≤5 MB RSS and ≤2 MB PSS targets are not met.
-Plain throughput and actual-payload SGR throughput meet the ≥250 MB/s target; the SGR
-benchmark label (5 MB) reports 217 MB/s.
+The ≤1.5 ms startup, ≤5 MB RSS and ≤2 MB PSS targets are not met. The binary size
+(≤300 KiB) and plain throughput (≥500 MB/s) targets are met; the SGR label is 208 MB/s
+and actual payload is ~250 MB/s.
 
 ---
 
@@ -142,31 +192,32 @@ benchmark label (5 MB) reports 217 MB/s.
 
 | Component | Operation | Goosy 0.2 | Goosy 2.0 |
 |:---|:---|:---:|:---:|
-| **O(1) Circular Scrollback** | 50,000 line scroll operations | 438,596 lines/s | **16.67M lines/s** (12.5–16.67M) |
-| **Plain ASCII Streaming** | 5 MB sequential plain text | 54.0 MB/s | **500 MB/s** (416–555) |
-| **SGR Truecolor Streaming** | 5 MB label (6.0 MB payload) | 104.0 MB/s | **217 MB/s label** (~261 MB/s actual) |
+| **O(1) Circular Scrollback** | 50,000 line scroll operations | 438,596 lines/s | **25M lines/s** |
+| **Plain ASCII Streaming** | 5 MB sequential plain text | 54.0 MB/s | **625 MB/s** (645–661 pinned clean) |
+| **SGR Truecolor Streaming** | 5 MB label (6.0 MB payload) | 104.0 MB/s | **208 MB/s label** (~250 MB/s actual) |
 | **PTY Round-Trip** | PTY spawn + epoll command dispatch | 2.0–3.0 ms | covered by pure Goose tests |
 | **Renderer Probe** | Wayland backend probe | Vulkan/OpenGL/Pixman passed | Pixman pure Goose only |
 
-Goosy 2.0 results were measured on the same host with 10 runs pinned to one CPU core
-at load average ~3. Values vary with host load. The SGR benchmark label is 5 MB but its
-payload is 6.0 MB per pass.
+Goosy 2.0 results are from the final pass 3 run on the same host. Values vary with host
+load (pinned clean runs 645–661 MB/s, noisy runs ~477 MB/s). This is the in-memory
+engine benchmark, not end-to-end PTY/rendering throughput. The SGR benchmark label is
+5 MB but its payload is 6.0 MB per pass.
 
 ---
 
 ## Key Findings
 
 1. **Pure Goose removes the C bridge and lowers memory:** idle RSS dropped from 32.2 MB
-   (0.2 Pixman) to ~10.9 MB, and PSS from 21.4 MB to ~4.7 MB. The ≤5 MB RSS and ≤2 MB PSS
-   targets are not met.
-2. **Startup:** 3.07 ms median (p95 3.74 ms, 30 strace runs) from `execve` to first
-   Wayland request. Lazy library loading cut ~2.5 ms from the previous pass, but the
-   ≤2 ms target is not met.
-3. **Throughput:** plain streaming is 500 MB/s median (target ≥250 MB/s met), SGR is
-   217 MB/s on the 5 MB label (~261 MB/s actual payload), and scrollback is ~16.67M
-   lines/s. The unified ring and 20-byte `PCell` removed the per-line scrollback copy.
-4. **Zero idle CPU:** Goosy 2.0 consumes 0 scheduler ticks and 0 context-switch
-   increments over 5 s while idle.
+   (0.2 Pixman) to ~5.9 MB, and PSS from 21.4 MB to ~2.3 MB. Only libc is mapped at idle;
+   default ASCII text uses embedded JetBrains Mono glyph tables. The ≤5 MB RSS and ≤2 MB
+   PSS targets are not met.
+2. **Startup:** 2.93 ms median (best 2.82 ms) from `execve` to first Wayland request.
+   The ≤1.5 ms target is not met.
+3. **Throughput:** plain streaming is 625 MB/s (target ≥500 MB/s met), SGR is 208 MB/s
+   on the 5 MB label (~250 MB/s actual payload), and scrollback is 25M lines/s. This is
+   the in-memory engine benchmark, not end-to-end rendering.
+4. **Zero idle CPU:** Goosy 2.0 consumes one thread, 0 scheduler ticks and 0
+   context-switch increments over 5 s while idle.
 5. **Known gaps:** Vulkan and OpenGL ES backends are not ported in 2.0. All renderer
-   selections use the pure Goose software backend. Binary size is 600,184 B (`-O2`);
-   the ≤250 KiB target is not met.
+   selections use the pure Goose software backend. Binary size is 272,504 B (266 KiB,
+   ≤300 KiB target met).
