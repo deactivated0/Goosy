@@ -36,6 +36,7 @@ extern "libc.so.6" {
     fn fileno(f: u64) -> i32;
     fn fclose(f: u64) -> i32;
     fn fread(buf: u8 &, size: u64, n: u64, f: u64) -> u64;
+    fn fgetc(f: u64) -> i32;
     fn fwrite(buf: const u8 &, size: u64, n: u64, f: u64) -> u64;
     fn getuid() -> u32;
     fn getpwuid(uid: u32) -> u64;
@@ -804,6 +805,25 @@ fn file_read(path: const u8[:], out_buf: u8[:]) -> i64 {
     fclose(f);
     return n as i64;
 }
+fn file_read_append(path: const u8[:], out: u8[>..]&) -> i64 {
+    if path.len <= 0 || path.len >= 1024 { return -1; }
+    let pc = sys::cstr_alloc(path);
+    if pc == 0 { return -1; }
+    let mode = sys::cstr_alloc("rb");
+    let f = fopen(pc, mode);
+    free(pc);
+    free(mode);
+    if f == 0 { return -1; }
+    var total: i64 = 0;
+    while total < 32768 {
+        let ch = fgetc(f);
+        if ch < 0 { break; }
+        out.push(ch as u8);
+        total += 1;
+    }
+    fclose(f);
+    return total;
+}
 
 var g_saved_cols: i32 = 0;
 var g_saved_rows: i32 = 0;
@@ -990,10 +1010,11 @@ fn poll_arm_repeat(delay_ms: i32, interval_ms: i32) {
     if g_timerfd < 0 { return; }
     sys::memset(g_its_buf, 0, 32);
     if delay_ms > 0 && interval_ms > 0 {
-        sys::wr_u64(g_its_buf, 0, (delay_ms / 1000) as u64);
-        sys::wr_u64(g_its_buf, 8, ((delay_ms % 1000) as u64) * 1000000);
-        sys::wr_u64(g_its_buf, 16, (interval_ms / 1000) as u64);
-        sys::wr_u64(g_its_buf, 24, ((interval_ms % 1000) as u64) * 1000000);
+        // struct itimerspec: it_interval first, then it_value (the initial delay).
+        sys::wr_u64(g_its_buf, 0, (interval_ms / 1000) as u64);
+        sys::wr_u64(g_its_buf, 8, ((interval_ms % 1000) as u64) * 1000000);
+        sys::wr_u64(g_its_buf, 16, (delay_ms / 1000) as u64);
+        sys::wr_u64(g_its_buf, 24, ((delay_ms % 1000) as u64) * 1000000);
     }
     let _ = timerfd_settime(g_timerfd, 0, g_its_buf, 0);
 }

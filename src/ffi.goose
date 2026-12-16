@@ -152,6 +152,7 @@ fn image_clear() { image::clear(); }
 
 fn env_get(name: const u8[:], out_buf: u8[:]) -> i64 { return posix::env_get(name, out_buf); }
 fn file_read(path: const u8[:], out_buf: u8[:]) -> i64 { return posix::file_read(path, out_buf); }
+fn file_read_append(path: const u8[:], out_buf: u8[>..]&) -> i64 { return posix::file_read_append(path, out_buf); }
 fn state_load_cols() -> i32 { return posix::state_load_cols(); }
 fn state_load_rows() -> i32 { return posix::state_load_rows(); }
 fn state_save_geometry(cols: i32, rows: i32) { posix::state_save_geometry(cols, rows); }

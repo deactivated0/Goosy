@@ -1108,100 +1108,133 @@ fn handle_timer_repeat() {
     }
 }
 
-// ---- lazy wayland-cursor FFI ----
-var g_wch: u64 = 0;
-var g_cur_load: u64 = 0;
-var g_cur_get: u64 = 0;
-var g_cur_destroy: u64 = 0;
-var g_cur_image_buf: u64 = 0;
+// ---- built-in cursor images (no theme library or theme file I/O) ----
+var g_cur_px: u64 = 0;
+var g_cur_total: u64 = 0;
+var g_cur_size: i32 = 24;
+var g_cur_slot: i64 = 2304;
+var g_cur_bufs: u64[7] = [0; 7];
 
-fn wc_sym(name: const u8[:]) -> u64 {
-    let c = sys::cstr_alloc(name);
-    let p = dlsym(g_wch, c);
-    free(c);
-    return p;
+inline fn cur_tri(ux: i32, uy: i32, ax: i32, ay: i32, bx: i32, by: i32, cx: i32, cy: i32) -> bool {
+    let d1 = (ux - ax) * (by - ay) - (uy - ay) * (bx - ax);
+    let d2 = (ux - bx) * (cy - by) - (uy - by) * (cx - bx);
+    let d3 = (ux - cx) * (ay - cy) - (uy - cy) * (ax - cx);
+    let neg = d1 < 0 || d2 < 0 || d3 < 0;
+    let pos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(neg && pos);
 }
-fn ensure_wcur() -> bool {
-    if g_wch != 0 { return g_cur_load != 0; }
-    let c = sys::cstr_alloc("libwayland-cursor.so.0");
-    g_wch = dlopen(c, 2);
-    free(c);
-    if g_wch == 0 { return false; }
-    g_cur_load = wc_sym("wl_cursor_theme_load");
-    g_cur_get = wc_sym("wl_cursor_theme_get_cursor");
-    g_cur_destroy = wc_sym("wl_cursor_theme_destroy");
-    g_cur_image_buf = wc_sym("wl_cursor_image_get_buffer");
-    return g_cur_load != 0;
-}
-fn wl_cursor_theme_load(name: u64, size: i32, shm: u64) -> u64 {
-    if !ensure_wcur() { return 0; }
-    return libffi::call3(g_cur_load, false, name, size as u64, shm);
-}
-fn wl_cursor_theme_get_cursor(theme: u64, name: u64) -> u64 {
-    if g_cur_get == 0 { return 0; }
-    return libffi::call2(g_cur_get, false, theme, name);
-}
-fn wl_cursor_theme_destroy(theme: u64) {
-    if g_cur_destroy != 0 { let _ = libffi::call1(g_cur_destroy, true, theme); }
-}
-fn wl_cursor_image_get_buffer(img: u64) -> u64 {
-    if g_cur_image_buf == 0 { return 0; }
-    return libffi::call1(g_cur_image_buf, false, img);
+inline fn cur_abs(v: i32) -> i32 { return if v < 0 { 0 - v } else { v }; }
+
+fn cursor_hit(shape: i32, u: i32, v: i32) -> bool {
+    if u < 0 || u > 23 || v < 0 || v > 23 { return false; }
+    if shape == 0 {
+        return (u >= 11 && u <= 12 && v >= 4 && v <= 19) ||
+               (u >= 7 && u <= 16 && (v == 4 || v == 5 || v == 18 || v == 19));
+    } else if shape == 1 {
+        return cur_tri(u, v, 2, 2, 2, 17, 12, 13) || (u >= 8 && u <= 11 && v >= 12 && v <= 22);
+    } else if shape == 2 {
+        let palm = u >= 7 && u <= 17 && v >= 11 && v <= 20;
+        let thumb = u >= 4 && u <= 8 && v >= 11 && v <= 16;
+        let fingers = v >= 5 && v <= 12 &&
+            ((u >= 7 && u <= 9) || (u >= 10 && u <= 12) || (u >= 13 && u <= 15) || (u >= 16 && u <= 18));
+        return palm || thumb || fingers;
+    } else if shape == 3 {
+        return (u >= 11 && u <= 12 && v >= 7 && v <= 17) ||
+               cur_tri(u, v, 11, 2, 15, 9, 7, 9) || cur_tri(u, v, 11, 22, 7, 15, 15, 15);
+    } else if shape == 4 {
+        return (u >= 7 && u <= 17 && v >= 11 && v <= 12) ||
+               cur_tri(u, v, 2, 12, 9, 7, 9, 17) || cur_tri(u, v, 22, 12, 15, 7, 15, 17);
+    } else if shape == 5 {
+        return cur_abs(u - v) <= 1 ||
+               cur_tri(u, v, 2, 2, 10, 4, 4, 10) || cur_tri(u, v, 22, 22, 14, 20, 20, 14);
+    }
+    return cur_abs(u - (23 - v)) <= 1 ||
+           cur_tri(u, v, 22, 2, 14, 4, 20, 10) || cur_tri(u, v, 2, 22, 10, 20, 4, 14);
 }
 
-// ---- cursor ----
+fn ensure_cursor() -> bool {
+    if g_cur_px != 0 { return true; }
+    let st = g_st;
+    let shm = sys::rd_u64(st, S_SHM);
+    if shm == 0 { return false; }
+    var size: i32 = 24;
+    let szs = getenv(sys::cstr_alloc("XCURSOR_SIZE"));
+    if szs != 0 {
+        var v: i32 = 0;
+        var k: i64 = 0;
+        while true {
+            let ch = sys::rd_u8(szs, k);
+            if ch < '0' || ch > '9' { break; }
+            v = v * 10 + ((ch - '0') as i32);
+            k += 1;
+        }
+        if v >= 16 && v <= 128 { size = v; }
+    }
+    let sc = sys::rd_i32(st, S_SCALE);
+    if sc > 1 { size *= sc; }
+    if size > 128 { size = 128; }
+    let stride = size * 4;
+    let slot = (stride as i64) * (size as i64);
+    let total = slot * 7;
+    let fd = memfd_create(sys::cstr_alloc("goosy-cursor"), MFD_CLOEXEC);
+    if fd < 0 { return false; }
+    if ftruncate(fd, total) < 0 { close(fd); return false; }
+    let px = mmap(0, total as u64, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if px == 0xFFFFFFFFFFFFFFFF { close(fd); return false; }
+    let pool = req3(shm, 0, iface("wl_shm_pool"), 0, 0, fd as u64, total as u64);
+    close(fd);
+    if pool == 0 { munmap(px, total as u64); return false; }
+    var i: i64 = 0;
+    while i < 7 {
+        let wb = req6(pool, 0, iface("wl_buffer"), 0, 0, (i * slot) as u64,
+                      size as u64, size as u64, stride as u64, 0);
+        if wb == 0 { destroy_req(pool, 1); munmap(px, total as u64); return false; }
+        g_cur_bufs[i] = wb;
+        i += 1;
+    }
+    destroy_req(pool, 1);
+    g_cur_px = px;
+    g_cur_size = size;
+    g_cur_slot = slot;
+    g_cur_total = total as u64;
+    return true;
+}
+
+fn draw_cursor(shape: i32, px: u64, size: i32, slot: i64) {
+    var y: i32 = 0;
+    while y < size {
+        let v = (y * 24) / size;
+        var x: i32 = 0;
+        while x < size {
+            let u = (x * 24) / size;
+            var col: u32 = 0;
+            if cursor_hit(shape, u, v) {
+                col = 0xFFFFFFFF;
+            } else if cursor_hit(shape, u - 1, v) || cursor_hit(shape, u + 1, v) ||
+                      cursor_hit(shape, u, v - 1) || cursor_hit(shape, u, v + 1) {
+                col = 0xFF000000;
+            }
+            sys::wr_u32(px, (y as i64) * (size as i64) * 4 + (x as i64) * 4, col);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
 fn set_cursor_shape(shape: i32) {
     let st = g_st;
     if st == 0 { return; }
     let ptr = sys::rd_u64(st, S_POINTER);
-    let shm = sys::rd_u64(st, S_SHM);
-    if ptr == 0 || shm == 0 { return; }
+    if ptr == 0 { return; }
     if sys::rd_i32(st, S_CURSOR_SHAPE) == shape && sys::rd_u64(st, S_CURSOR_SURFACE) != 0 { return; }
     sys::wr_i32(st, S_CURSOR_SHAPE, shape);
-    var theme = sys::rd_u64(st, S_CURSOR_THEME);
-    if theme == 0 {
-        var size: i32 = 24;
-        let szs = getenv(sys::cstr_alloc("XCURSOR_SIZE"));
-        if szs != 0 {
-            var v: i32 = 0;
-            var k: i64 = 0;
-            while true {
-                let ch = sys::rd_u8(szs, k);
-                if ch < '0' || ch > '9' { break; }
-                v = v * 10 + ((ch - '0') as i32);
-                k += 1;
-            }
-            if v >= 16 && v <= 128 { size = v; }
-        }
-        let sc = sys::rd_i32(st, S_SCALE);
-        size *= if sc > 0 { sc } else { 1 };
-        let theme_name = getenv(sys::cstr_alloc("XCURSOR_THEME"));
-        theme = wl_cursor_theme_load(theme_name, size, shm);
-        sys::wr_u64(st, S_CURSOR_THEME, theme);
-    }
-    if theme == 0 { return; }
-    var cur: u64 = 0;
     var idx = shape;
     if idx < 0 || idx > 6 { idx = 1; }
-    if idx == 0 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("text")); }
-    if cur == 0 && idx == 0 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("xterm")); }
-    if cur == 0 && idx == 1 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("default")); }
-    if cur == 0 && idx == 1 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("left_ptr")); }
-    if cur == 0 && idx == 2 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("pointer")); }
-    if cur == 0 && idx == 2 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("hand2")); }
-    if cur == 0 && idx == 3 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("ns-resize")); }
-    if cur == 0 && idx == 4 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("ew-resize")); }
-    if cur == 0 && idx == 5 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("nwse-resize")); }
-    if cur == 0 && idx == 6 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("nesw-resize")); }
-    if cur == 0 && idx != 1 { cur = wl_cursor_theme_get_cursor(theme, sys::cstr_alloc("default")); }
-    if cur == 0 { return; }
-    let count = sys::rd_u32(cur, 0);
-    if count < 1 { return; }
-    let images = sys::rd_u64(cur, 8);
-    let img = sys::rd_u64(images, 0);
-    if img == 0 { return; }
-    let buf = wl_cursor_image_get_buffer(img);
-    if buf == 0 { return; }
+    if !ensure_cursor() { return; }
+    let size = g_cur_size;
+    let slot = g_cur_slot;
+    let base = g_cur_px + (idx as i64 * slot) as u64;
+    draw_cursor(idx, base, size, slot);
     var cs = sys::rd_u64(st, S_CURSOR_SURFACE);
     if cs == 0 {
         let comp = sys::rd_u64(st, S_COMPOSITOR);
@@ -1210,10 +1243,15 @@ fn set_cursor_shape(shape: i32) {
         sys::wr_u64(st, S_CURSOR_SURFACE, cs);
     }
     if cs == 0 { return; }
+    let buf = g_cur_bufs[idx];
+    if buf == 0 { return; }
     let _ = req3(cs, 1, 0, 0, buf, 0, 0);
-    let _ = req4(cs, 9, 0, 0, 0, 0, sys::rd_u32(img, 0), sys::rd_u32(img, 4));
+    let _ = req4(cs, 9, 0, 0, 0, 0, size as u64, size as u64);
     let _ = req0(cs, 6, 0, 0);
-    let _ = req4(ptr, 0, 0, 0, sys::rd_u32(st, S_LAST_SERIAL), cs, sys::rd_u32(img, 8), sys::rd_u32(img, 12));
+    let hx: i32 = if idx == 1 { 2 } else if idx == 2 { 8 } else if idx == 0 { 11 } else { 12 };
+    let hy: i32 = if idx == 1 { 2 } else if idx == 2 { 5 } else if idx == 0 { 12 } else { 12 };
+    let _ = req4(ptr, 0, 0, 0, sys::rd_u32(st, S_LAST_SERIAL),
+                 cs, ((hx * size) / 24) as u64, ((hy * size) / 24) as u64);
 }
 
 // ---- shm buffers ----
@@ -1264,20 +1302,13 @@ fn acquire_buffer() -> u64 {
     let pw = sys::rd_i32(st, S_WIDTH) * sys::rd_i32(st, S_SCALE);
     let ph = sys::rd_i32(st, S_HEIGHT) * sys::rd_i32(st, S_SCALE);
     if pw <= 0 || ph <= 0 || pw > MAX_DIM || ph > MAX_DIM { return 0; }
-    var i: i64 = 0;
-    while i < 2 {
-        let off = if i == 0 { S_BUF0 } else { S_BUF1 };
-        let b = st + (off as u64);
-        if sys::rd_i32(b, 40) == 0 {
-            if sys::rd_i32(b, 16) != pw || sys::rd_i32(b, 20) != ph {
-                destroy_shm_buffer(st, off);
-                if create_shm_buffer(st, off, pw, ph) != 0 { return 0; }
-            }
-            return b;
-        }
-        i += 1;
+    let b = st + (S_BUF0 as u64);
+    if sys::rd_i32(b, 40) != 0 { return 0; }
+    if sys::rd_i32(b, 16) != pw || sys::rd_i32(b, 20) != ph {
+        destroy_shm_buffer(st, S_BUF0);
+        if create_shm_buffer(st, S_BUF0, pw, ph) != 0 { return 0; }
     }
-    return 0;
+    return b;
 }
 fn commit_damage(buf: u64, x: i32, y: i32, w: i32, h: i32, request_frame: bool) {
     let st = g_st;
@@ -1646,10 +1677,16 @@ fn close() {
     while i < MAX_CLIP_OUT { finish_out(st, S_CLIP_OUT + i * 48); i += 1; }
     let cs = sys::rd_u64(st, S_CURSOR_SURFACE);
     if cs != 0 { destroy_req(cs, 0); sys::wr_u64(st, S_CURSOR_SURFACE, 0); }
-    let ct = sys::rd_u64(st, S_CURSOR_THEME);
-    if ct != 0 { wl_cursor_theme_destroy(ct); sys::wr_u64(st, S_CURSOR_THEME, 0); }
+    if g_cur_px != 0 {
+        var ci: i64 = 0;
+        while ci < 7 {
+            if g_cur_bufs[ci] != 0 { destroy_req(g_cur_bufs[ci], 0); g_cur_bufs[ci] = 0; }
+            ci += 1;
+        }
+        munmap(g_cur_px, g_cur_total);
+        g_cur_px = 0;
+    }
     destroy_shm_buffer(st, S_BUF0);
-    destroy_shm_buffer(st, S_BUF1);
     let fs = sys::rd_u64(st, S_FRACT_SCALE);
     if fs != 0 { destroy_req(fs, 0); }
     let vp = sys::rd_u64(st, S_VIEWPORT);

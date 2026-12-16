@@ -2,6 +2,12 @@
 namespace icon;
 
 let SPAN_COUNT: i32 = 542;
+// SPANS holds three contiguous sets: 16 px (99), 24 px (183), 32 px (260).
+let SPAN_16_COUNT: i32 = 99;
+let SPAN_24_START: i32 = 99;
+let SPAN_24_COUNT: i32 = 183;
+let SPAN_32_START: i32 = 282;
+let SPAN_32_COUNT: i32 = 260;
 let SPANS: u64[542] = [
     0x00A2F8F7F7010108,
     0x0050F2EFEF010109,

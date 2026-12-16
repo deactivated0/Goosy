@@ -12,6 +12,9 @@ import src.parser;
 import src.renderer;
 import src.screen;
 
+extern fn trim_memory() -> bool = "gs_trim_memory";
+extern fn malloc_trim(n: u64) -> i32 = "malloc_trim";
+
 fn calc_grid(win_w: i32, win_h: i32, scale: i32, pad_px: i32, cell_w: i32, cell_h: i32, title_h: i32) -> i32, i32 {
     let eff_w = win_w * scale - 2 * pad_px * scale;
     let eff_h = win_h * scale - title_h - 2 * pad_px * scale;
@@ -35,8 +38,8 @@ fn px_to_cell(px: i32, py: i32, scale: i32, pad_px: i32, cell_w: i32, cell_h: i3
 }
 
 fn update_drag_endpoint(scr: screen::Screen&, px: i32, py: i32, sc: i32, pad_px: i32, title_h: i32, override_row: i32) {
-    let c, pr = px_to_cell(px, py, sc, pad_px, ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
-    let r = if override_row >= 0 && override_row < scr.rows { override_row } else { pr };
+    let c, pr = px_to_cell(px, py, sc, pad_px, ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
+    let r = if override_row >= 0 && override_row < scr.st.rows { override_row } else { pr };
     let abs_r = screen::visible_row_to_abs(scr, r);
     screen::update_drag_abs(scr, c, abs_r);
 }
@@ -168,7 +171,7 @@ fn main() {
     var par = parser::Parser { allow_osc52: cfg.allow_osc52, .. };
     var mstate = modes::new_state();
 
-    guard ffi::pty_spawn("", "xterm-256color", scr.cols, scr.rows, init_cols * init_cw, init_rows * init_ch) == 0 else {
+    guard ffi::pty_spawn("", "xterm-256color", scr.st.cols, scr.st.rows, init_cols * init_cw, init_rows * init_ch) == 0 else {
         print("goosy: failed to spawn PTY shell");
         exit(1);
     }
@@ -178,9 +181,9 @@ fn main() {
         exit(1);
     }
 
-    var pty_buf: u8[262144] = [0; 262144];
+    var pty_buf: u8[16384] = [0; 16384];
+    var clip_buf: u8[>..] = [];
     var key_utf8: u8[16]    = [0; 16];
-    var clip_buf: u8[262144] = [0; 262144];
     var key_out: u8[>..]    = [];
     var paste_out: u8[>..]  = [];
     var sel_out: u8[>..]    = [];
@@ -223,6 +226,8 @@ fn main() {
     var touch_last_y: i32  = 0;
 
     renderer::draw_frame(scr, cfg, mstate, focused, hover_btn, pressed_btn);
+    let _ = trim_memory();
+    let _ = malloc_trim(0);
 
     while running {
         if ffi::wl_dispatch_pending() < 0 || ffi::wl_flush() < 0 { break; }
@@ -233,12 +238,12 @@ fn main() {
         let cell_h_cur = ffi::font_cell_height();
         let pad_px_cur = cfg.padding * sc_cur;
         let content_top_cur = title_h_cur + pad_px_cur;
-        let content_bot_cur = content_top_cur + scr.rows * cell_h_cur;
+        let content_bot_cur = content_top_cur + scr.st.rows * cell_h_cur;
         let win_h_cur = ffi::wl_height() * sc_cur;
 
         var scroll_step: i32 = 0;
         var scroll_interval_ms: i32 = -1;
-        if drag_left && !scr.alt_screen && scr.sb_count > 0 {
+        if drag_left && !scr.st.alt_screen && scr.st.sb_count > 0 {
             let sd, si = screen::calc_autoscroll(ptr_y * sc_cur, content_top_cur, content_bot_cur,
                                                  win_h_cur, cell_h_cur, sc_cur, drag_start_y * sc_cur, autoscroll_active);
             scroll_step = sd;
@@ -267,7 +272,7 @@ fn main() {
         let ready = ffi::poll_wait(poll_timeout);
         if ready == ffi::POLL_ERR { break; }
 
-        if drag_left && !scr.alt_screen && scr.sb_count > 0 {
+        if drag_left && !scr.st.alt_screen && scr.st.sb_count > 0 {
             let sd, si = screen::calc_autoscroll(ptr_y * sc_cur, content_top_cur, content_bot_cur,
                                                  win_h_cur, cell_h_cur, sc_cur, drag_start_y * sc_cur, autoscroll_active);
             if sd != 0 && si > 0 {
@@ -277,7 +282,7 @@ fn main() {
                     autoscroll_active = true;
                     last_autoscroll_ns = now_ns;
                     screen::scroll_viewport(scr, sd);
-                    let edge_row = if sd > 0 { 0 } else { scr.rows - 1 };
+                    let edge_row = if sd > 0 { 0 } else { scr.st.rows - 1 };
                     update_drag_endpoint(scr, ptr_x, ptr_y, sc_cur, cfg.padding, title_h_cur, edge_row);
                 }
             } else {
@@ -314,7 +319,7 @@ fn main() {
                 let cw = ffi::font_cell_width();
                 let ch = ffi::font_cell_height();
                 let nc, nr = calc_grid(w, h, sc, cfg.padding, cw, ch, title_h);
-                if nc != scr.cols || nr != scr.rows {
+                if nc != scr.st.cols || nr != scr.st.rows {
                     screen::resize(scr, nc, nr);
                     ffi::pty_resize(nc, nr, nc * cw, nr * ch);
                     if cfg.remember_window_size && ffi::wl_is_maximized() == 0 && ffi::wl_is_fullscreen() == 0 {
@@ -331,8 +336,8 @@ fn main() {
                     autoscroll_active = false;
                     ctrl_link_press = false;
                 }
-                scr.title_dirty = true;
-                screen::mark_row_dirty(scr, scr.cy);
+                scr.st.title_dirty = true;
+                screen::mark_row_dirty(scr, scr.st.cy);
             } else if ev == ffi::EV_KEY {
                 let sym   = ffi::wl_ev_a();
                 let mods  = ffi::wl_ev_b();
@@ -376,7 +381,7 @@ fn main() {
                     } else if !ctrl && ulen == 1 {
                         let hit = modes::url_feed_char(mstate, key_utf8[0]);
                         if hit >= 0 && hit < mstate.url_count {
-                            let _ = ffi::open_url(mstate.urls[hit].url);
+                            let _ = ffi::open_url(modes::url_of_item(mstate.urls[hit]));
                             mstate.kind = modes::MODE_NORMAL;
                         }
                         screen::mark_all_dirty(scr);
@@ -415,13 +420,13 @@ fn main() {
                     } else if act == input::ACT_FONT_RST {
                         adjust_font(scr, cfg, font_size, base_font_size, 0);
                     } else if act == input::ACT_SCROLL_UP {
-                        screen::scroll_viewport(scr, scr.rows / 2);
+                        screen::scroll_viewport(scr, scr.st.rows / 2);
                     } else if act == input::ACT_SCROLL_DN {
-                        screen::scroll_viewport(scr, -(scr.rows / 2));
+                        screen::scroll_viewport(scr, -(scr.st.rows / 2));
                     } else if act == input::ACT_SEARCH_START {
                         modes::enter_search(mstate, scr);
                     } else if act == input::ACT_SPAWN_TERM {
-                        let _ = ffi::spawn_self(scr.cwd);
+                        let _ = ffi::spawn_self(scr.st.cwd);
                     } else if act == input::ACT_URL_MODE {
                         modes::enter_url_mode(mstate, scr, cfg.url_label_letters);
                     } else if act == input::ACT_UNICODE_MODE {
@@ -439,14 +444,18 @@ fn main() {
                             }
                         }
                     } else if !input::is_modifier_key(sym) {
-                        input::translate_key(key_out, sym, mods, key_utf8[..ulen], scr.app_cursor, scr.kitty_keyboard_flags);
+                        input::translate_key(key_out, sym, mods, key_utf8[..ulen], scr.st.app_cursor, scr.st.kitty_keyboard_flags);
                         if key_out.len > 0 {
-                            if scr.view_offset > 0 { scr.view_offset = 0; screen::mark_all_dirty(scr); }
+                            if scr.st.view_offset > 0 { scr.st.view_offset = 0; screen::mark_all_dirty(scr); }
                             ffi::pty_write(key_out);
                         }
                     }
                 }
             } else if ev == ffi::EV_CLIPBOARD_DATA || ev == ffi::EV_PRIMARY_DATA {
+                if clip_buf.len < 262144 {
+                    clip_buf.clear();
+                    while clip_buf.len < 262144 { clip_buf.push(0); }
+                }
                 let n = if ev == ffi::EV_CLIPBOARD_DATA {
                     ffi::wl_clipboard_read(clip_buf)
                 } else {
@@ -456,7 +465,7 @@ fn main() {
                     if mstate.kind == modes::MODE_SEARCH {
                         modes::search_append_text(mstate, scr, clip_buf[..n]);
                     } else {
-                        input::format_paste(paste_out, clip_buf[..n], scr.bracketed_paste);
+                        input::format_paste(paste_out, clip_buf[..n], scr.st.bracketed_paste);
                         if paste_out.len > 0 { ffi::pty_write(paste_out); }
                     }
                 }
@@ -480,9 +489,9 @@ fn main() {
                     let pad_px = cfg.padding * sc;
                     let ch_px = ffi::font_cell_height();
                     let content_top = title_h + pad_px;
-                    let content_bot = content_top + scr.rows * ch_px;
+                    let content_bot = content_top + scr.st.rows * ch_px;
                     let win_h = ffi::wl_height() * sc;
-                    if !scr.alt_screen && scr.sb_count > 0 {
+                    if !scr.st.alt_screen && scr.st.sb_count > 0 {
                         let sd, si = screen::calc_autoscroll(ptr_y * sc, content_top, content_bot,
                                                              win_h, ch_px, sc, drag_start_y * sc, autoscroll_active);
                         if sd != 0 && si > 0 {
@@ -492,7 +501,7 @@ fn main() {
                                 autoscroll_active = true;
                                 last_autoscroll_ns = now_ns;
                                 screen::scroll_viewport(scr, sd);
-                                let edge_row = if sd > 0 { 0 } else { scr.rows - 1 };
+                                let edge_row = if sd > 0 { 0 } else { scr.st.rows - 1 };
                                 update_drag_endpoint(scr, ptr_x, ptr_y, sc, cfg.padding, title_h, edge_row);
                             }
                         } else {
@@ -501,7 +510,7 @@ fn main() {
                     }
                 } else if mouse_tracking_press {
                     let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                     if c != mouse_press_c || r != mouse_press_r {
                         // User dragged across cells: release synthetic press on client app & begin local selection!
                         input::encode_mouse(mouse_out, scr, 0, mouse_press_c, mouse_press_r, false);
@@ -520,19 +529,19 @@ fn main() {
                     }
                 } else if drag_right {
                     let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                     screen::extend_selection(scr, c, r, right_force_c);
                 } else if resize_edge != RESIZE_NONE {
                     if hover_btn != renderer::BTN_NONE {
                         hover_btn = renderer::BTN_NONE;
-                        scr.title_dirty = true;
+                        scr.st.title_dirty = true;
                     }
                     ffi::wl_set_cursor_shape(cursor_for_resize_edge(resize_edge));
                 } else if title_h > 0 && ptr_y * sc < title_h {
                     let next_hover = hit_test_title_bar(ptr_x, ptr_y, win_w, title_h, sc);
                     if hover_btn != next_hover {
                         hover_btn = next_hover;
-                        scr.title_dirty = true;
+                        scr.st.title_dirty = true;
                     }
                     if hover_btn != renderer::BTN_NONE {
                         ffi::wl_set_cursor_shape(2); // pointer
@@ -542,10 +551,10 @@ fn main() {
                 } else {
                     if hover_btn != renderer::BTN_NONE {
                         hover_btn = renderer::BTN_NONE;
-                        scr.title_dirty = true;
+                        scr.st.title_dirty = true;
                     }
                     let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                     let cell = screen::visible_cell(scr, c, r);
                     if cell.link_id > 0 || screen::has_url_at(scr, c, r) {
                         ffi::wl_set_cursor_shape(2); // pointer for hyperlinks
@@ -574,7 +583,7 @@ fn main() {
                     if btn == 272 { // Left click
                         if pressed {
                             pressed_btn = hover_btn;
-                            scr.title_dirty = true;
+                            scr.st.title_dirty = true;
                             if hover_btn == renderer::BTN_NONE {
                                 let now = ffi::time_monotonic_ns();
                                 if now - last_title_click_ns < 350000000 {
@@ -588,7 +597,7 @@ fn main() {
                         } else {
                             let was_pressed = pressed_btn;
                             pressed_btn = renderer::BTN_NONE;
-                            scr.title_dirty = true;
+                            scr.st.title_dirty = true;
                             if was_pressed == renderer::BTN_CLOSE && hover_btn == renderer::BTN_CLOSE {
                                 running = false;
                                 break;
@@ -601,7 +610,7 @@ fn main() {
                     }
                 } else {
                     let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
 
                     if btn == 272 { // Left click
                         if pressed {
@@ -642,7 +651,7 @@ fn main() {
                                         ffi::wl_primary_set(sel_out);
                                         ffi::wl_clipboard_set(sel_out);
                                     }
-                                } else if shift || scr.mouse_mode == 0 {
+                                } else if shift || scr.st.mouse_mode == 0 {
                                     mouse_tracking_press = false;
                                     drag_left = true;
                                     drag_start_y = ptr_y;
@@ -655,8 +664,8 @@ fn main() {
                                 } else {
                                     // Client mouse tracking active (agy, codex, etc.):
                                     // If there was an active text selection, dismiss it on click!
-                                    if scr.sel_active {
-                                        scr.sel_active = false;
+                                    if scr.st.sel_active {
+                                        scr.st.sel_active = false;
                                         screen::mark_all_dirty(scr);
                                     }
                                     mouse_tracking_press = true;
@@ -674,13 +683,13 @@ fn main() {
                                 drag_left = false;
                                 autoscroll_active = false;
                                 mouse_tracking_press = false;
-                                if scr.sel_active {
-                                    if click_count == 1 && scr.sel_x0 == scr.sel_x1 && scr.sel_id0 == scr.sel_id1 && !shift {
-                                        scr.sel_active = false;
+                                if scr.st.sel_active {
+                                    if click_count == 1 && scr.st.sel_x0 == scr.st.sel_x1 && scr.st.sel_id0 == scr.st.sel_id1 && !shift {
+                                        scr.st.sel_active = false;
                                         screen::mark_all_dirty(scr);
                                     } else {
-                                        scr.sel_anchor_x0 = scr.sel_x0; scr.sel_anchor_id0 = scr.sel_id0;
-                                        scr.sel_anchor_x1 = scr.sel_x1; scr.sel_anchor_id1 = scr.sel_id1;
+                                        scr.st.sel_anchor_x0 = scr.st.sel_x0; scr.st.sel_anchor_id0 = scr.st.sel_id0;
+                                        scr.st.sel_anchor_x1 = scr.st.sel_x1; scr.st.sel_anchor_id1 = scr.st.sel_id1;
                                         screen::extract_selection(scr, sel_out);
                                         if sel_out.len > 0 {
                                             ffi::wl_primary_set(sel_out);
@@ -693,24 +702,24 @@ fn main() {
                                 mouse_tracking_press = false;
                                 input::encode_mouse(mouse_out, scr, 0, c, r, false);
                                 if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
-                                if scr.sel_active {
-                                    scr.sel_active = false;
+                                if scr.st.sel_active {
+                                    scr.st.sel_active = false;
                                     screen::mark_all_dirty(scr);
                                 }
-                            } else if scr.mouse_mode != 0 && !shift {
+                            } else if scr.st.mouse_mode != 0 && !shift {
                                 input::encode_mouse(mouse_out, scr, 0, c, r, false);
                                 if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                             }
                         }
                     } else if btn == 274 { // Middle click: paste from primary selection or forward to client
-                        if scr.mouse_mode != 0 && !shift {
+                        if scr.st.mouse_mode != 0 && !shift {
                             input::encode_mouse(mouse_out, scr, 1, c, r, pressed);
                             if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                         } else if pressed {
                             ffi::wl_primary_request();
                         }
                     } else if btn == 273 { // Right click
-                        if scr.mouse_mode != 0 && !shift {
+                        if scr.st.mouse_mode != 0 && !shift {
                             input::encode_mouse(mouse_out, scr, 2, c, r, pressed);
                             if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                         } else if pressed {
@@ -719,9 +728,9 @@ fn main() {
                             screen::extend_selection(scr, c, r, ctrl);
                         } else {
                             drag_right = false;
-                            if scr.sel_active {
-                                scr.sel_anchor_x0 = scr.sel_x0; scr.sel_anchor_id0 = scr.sel_id0;
-                                scr.sel_anchor_x1 = scr.sel_x1; scr.sel_anchor_id1 = scr.sel_id1;
+                            if scr.st.sel_active {
+                                scr.st.sel_anchor_x0 = scr.st.sel_x0; scr.st.sel_anchor_id0 = scr.st.sel_id0;
+                                scr.st.sel_anchor_x1 = scr.st.sel_x1; scr.st.sel_anchor_id1 = scr.st.sel_id1;
                                 screen::extract_selection(scr, sel_out);
                                 if sel_out.len > 0 {
                                     ffi::wl_primary_set(sel_out);
@@ -743,16 +752,16 @@ fn main() {
                 if delta != 0 {
                     if ctrl {
                         adjust_font(scr, cfg, font_size, base_font_size, if delta < 0 { 1 } else { -1 });
-                    } else if !drag_left && !drag_right && scr.mouse_mode != 0 && !shift {
+                    } else if !drag_left && !drag_right && scr.st.mouse_mode != 0 && !shift {
                         let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                              ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+                                              ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                         let mbtn: i32 = if delta < 0 { 64 } else { 65 };
                         input::encode_mouse(mouse_out, scr, mbtn, c, r, true);
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
-                    } else if !drag_left && !drag_right && scr.alt_screen && scr.alt_scroll_mode && !shift {
+                    } else if !drag_left && !drag_right && scr.st.alt_screen && scr.st.alt_scroll_mode && !shift {
                         mouse_out.clear();
                         let dir_b: u8 = if delta < 0 { 'A' } else { 'B' };
-                        let mid_b: u8 = if scr.app_cursor { 'O' } else { '[' };
+                        let mid_b: u8 = if scr.st.app_cursor { 'O' } else { '[' };
                         for _ in 0..3 {
                             mouse_out.push(0x1B);
                             mouse_out.push(mid_b);
@@ -765,7 +774,7 @@ fn main() {
                             update_drag_endpoint(scr, ptr_x, ptr_y, sc, cfg.padding, title_h, -1);
                         } else if drag_right {
                             let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                                  ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+                                                  ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                             screen::extend_selection(scr, c, r, right_force_c);
                         }
                         screen::mark_all_dirty(scr);
@@ -789,13 +798,13 @@ fn main() {
                     if !touch_selecting && held_ms >= cfg.touch_long_press_ms {
                         touch_selecting = true;
                         let c0, r0 = px_to_cell(touch_start_x, touch_start_y, sc, cfg.padding,
-                                                ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+                                                ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                         let abs_r0 = screen::visible_row_to_abs(scr, r0);
                         screen::set_sel_abs(scr, screen::SEL_CHAR, c0, abs_r0, c0, abs_r0);
                     }
                     if touch_selecting {
                         let c1, r1 = px_to_cell(tx, ty, sc, cfg.padding,
-                                                ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+                                                ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                         let abs_r1 = screen::visible_row_to_abs(scr, r1);
                         screen::update_drag_abs(scr, c1, abs_r1);
                     } else {
@@ -813,13 +822,13 @@ fn main() {
                     let is_csd = cfg.title_bar && (ffi::wl_is_csd() != 0);
                     let title_h = if is_csd { cfg.title_bar_height * sc } else { 0 };
 
-                    if touch_selecting && scr.sel_active {
+                    if touch_selecting && scr.st.sel_active {
                         screen::extract_selection(scr, sel_out);
                         if sel_out.len > 0 { ffi::wl_primary_set(sel_out); }
-                    } else if scr.mouse_mode != 0 {
+                    } else if scr.st.mouse_mode != 0 {
                         // Tap emulates left click when client wants mouse events
                         let c, r = px_to_cell(touch_start_x, touch_start_y, sc, cfg.padding,
-                                              ffi::font_cell_width(), ffi::font_cell_height(), scr.cols, scr.rows, title_h);
+                                              ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                         input::encode_mouse(mouse_out, scr, 0, c, r, true);
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                         input::encode_mouse(mouse_out, scr, 0, c, r, false);
@@ -867,18 +876,18 @@ fn main() {
             }
         }
 
-        if scr.title_dirty {
-            ffi::wl_set_title(scr.title);
+        if scr.st.title_dirty {
+            ffi::wl_set_title(scr.st.title);
         }
 
         if running {
             renderer::draw_frame(scr, cfg, mstate, focused, hover_btn, pressed_btn);
-            scr.title_dirty = false;
+            scr.st.title_dirty = false;
         }
     }
 
     if cfg.remember_window_size && ffi::cmdline_has_custom_size() == 0 && ffi::wl_is_maximized() == 0 && ffi::wl_is_fullscreen() == 0 {
-        ffi::state_save_geometry(scr.cols, scr.rows);
+        ffi::state_save_geometry(scr.st.cols, scr.st.rows);
     }
 
     ffi::pty_close();

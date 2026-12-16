@@ -322,10 +322,10 @@ fn push_u32_dec(out: u8[>..]&, v: i32) {
 
 fn encode_mouse(out: u8[>..]&, s: screen::Screen&, btn: i32, col: i32, row: i32, pressed: bool) {
     out.clear();
-    if s.mouse_mode == 0 { return; }
+    if s.st.mouse_mode == 0 { return; }
     let x1 = col + 1;
     let y1 = row + 1;
-    if s.mouse_sgr {
+    if s.st.mouse_sgr {
         out.append("\x1b[<");
         push_u32_dec(out, btn);
         out.push(';');

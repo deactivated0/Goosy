@@ -451,19 +451,32 @@ fn cursor(px: i32, py: i32, cell_w: i32, cell_h: i32, color: u32, style: i32) {
 
 fn title_icon(x: i32, y: i32, size_px: i32) -> i32 {
     if size_px <= 0 { return 0; }
+    // Pick exactly one pre-rasterized size set; all three sets must not be drawn together.
+    var start: i32 = 0;
+    var count: i32 = icon::SPAN_16_COUNT;
+    var base: i32 = 16;
+    if size_px >= 32 {
+        start = icon::SPAN_32_START;
+        count = icon::SPAN_32_COUNT;
+        base = 32;
+    } else if size_px >= 24 {
+        start = icon::SPAN_24_START;
+        count = icon::SPAN_24_COUNT;
+        base = 24;
+    }
     var i: i32 = 0;
-    while i < icon::SPAN_COUNT {
-        let s = icon::SPANS[i];
+    while i < count {
+        let s = icon::SPANS[start + i];
         let sx = (s & 0xFF) as i32;
         let sy = ((s >> 8) & 0xFF) as i32;
         let sw = ((s >> 16) & 0xFF) as i32;
         let argb = ((s >> 24) & 0xFFFFFFFF) as u32;
         let a = (argb >> 24) & 0xFF;
         if a != 0 {
-            let dx = x + (sx * size_px) / 16;
-            let dy = y + (sy * size_px) / 16;
-            let dw = (sw * size_px) / 16;
-            let dh = size_px / 16;
+            let dx = x + (sx * size_px) / base;
+            let dy = y + (sy * size_px) / base;
+            let dw = x + (((sx + sw) * size_px + base - 1) / base) - dx;
+            let dh = y + (((sy + 1) * size_px + base - 1) / base) - dy;
             if dw > 0 && dh > 0 {
                 if a == 255 {
                     fill_rect(dx, dy, dw, dh, argb & 0xFFFFFF);

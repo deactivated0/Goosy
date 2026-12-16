@@ -41,6 +41,7 @@ fn draw_url_labels(m: modes::ModeState&, top_y: i32, pad_px: i32, cols: i32, cel
     let lbl_bg: u32 = 0xFFD787;
     for i in 0..m.url_count {
         let u = m.urls[i];
+        let url = modes::url_of_item(u);
         let py = top_y + pad_px + u.row * cell_h;
         var col = u.col_start;
         for k in 0..u.label.len {
@@ -52,9 +53,9 @@ fn draw_url_labels(m: modes::ModeState&, top_y: i32, pad_px: i32, cols: i32, cel
         if m.url_show_text && col < cols {
             ffi::render_cell(pad_px + col * cell_w, py, cell_w, cell_h, ':', lbl_fg, lbl_bg, 0, 1);
             col += 1;
-            for k in 0..u.url.len {
+            for k in 0..url.len {
                 if col >= cols { break; }
-                ffi::render_cell(pad_px + col * cell_w, py, cell_w, cell_h, u.url[k], lbl_fg, lbl_bg, 0, 1);
+                ffi::render_cell(pad_px + col * cell_w, py, cell_w, cell_h, url[k], lbl_fg, lbl_bg, 0, 1);
                 col += 1;
             }
         }
@@ -88,7 +89,7 @@ fn draw_title_bar(s: screen::Screen&, cfg: config::Config&, focused: bool,
         ffi::render_fill_rect(icon_x + 7, icon_y + 9, 5 * scale, 2, icon_col);
     }
 
-    let title_bytes: const u8[:] = if s.title.len > 0 { s.title } else { cfg.title };
+    let title_bytes: const u8[:] = if s.st.title.len > 0 { s.st.title } else { cfg.title };
     let title_fg: u32 = if focused { 0xEAEAEA } else { 0x666666 };
     let ui_cw = ffi::font_ui_cell_width();
     let ui_ch = ffi::font_ui_cell_height();
@@ -194,10 +195,10 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
     let title_h = if is_csd { cfg.title_bar_height * scale } else { 0 };
 
     let is_gpu = ffi::renderer_get_active_type() != ffi::RENDERER_PIXMAN;
-    let is_full = is_gpu || (s.full_redraw_frames > 0);
-    var any_dirty = (s.full_redraw_frames > 0) || s.title_dirty || (m.kind != modes::MODE_NORMAL);
+    let is_full = is_gpu || (s.st.full_redraw_frames > 0);
+    var any_dirty = (s.st.full_redraw_frames > 0) || s.st.title_dirty || (m.kind != modes::MODE_NORMAL);
     if !any_dirty {
-        for r in 0..s.rows {
+        for r in 0..s.st.rows {
             if r < s.dirty_rows.len && s.dirty_rows[r] > 0 {
                 any_dirty = true;
                 break;
@@ -218,18 +219,18 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
         ffi::render_fill_rect(0, title_h, win_w, win_h - title_h, cfg.palette.bg);
     }
 
-    if is_csd && (is_full || s.title_dirty) {
+    if is_csd && (is_full || s.st.title_dirty) {
         draw_title_bar(s, cfg, focused, hover_btn, pressed_btn, scale, win_w, title_h, cell_w, cell_h);
-        s.title_dirty = false;
+        s.st.title_dirty = false;
     }
 
-    let is_live = (s.view_offset == 0 || s.alt_screen);
-    let sel_active = s.sel_active;
+    let is_live = (s.st.view_offset == 0 || s.st.alt_screen);
+    let sel_active = s.st.sel_active;
 
     // PASS 1: Fill cell backgrounds for all dirty rows in batched horizontal runs
-    for row in 0..s.rows {
+    for row in 0..s.st.rows {
         let row_dirty = is_full || (row < s.dirty_rows.len && s.dirty_rows[row] > 0) ||
-                        (m.kind != modes::MODE_NORMAL && row == s.rows - 1);
+                        (m.kind != modes::MODE_NORMAL && row == s.st.rows - 1);
         if !row_dirty { continue; }
 
         let py = title_h + pad_px + row * cell_h;
@@ -237,16 +238,16 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
             if pad_px > 0 {
                 ffi::render_fill_rect(0, py, pad_px, cell_h, cfg.palette.bg);
             }
-            let right_x = pad_px + s.cols * cell_w;
+            let right_x = pad_px + s.st.cols * cell_w;
             if right_x < win_w {
                 ffi::render_fill_rect(right_x, py, win_w - right_x, cell_h, cfg.palette.bg);
             }
         }
         let phys_r = if is_live { screen::phys_row(s, row) } else { 0 };
-        let row_base = (phys_r as i64) * s.cols;
+        let row_base = (phys_r as i64) * s.st.cols;
 
         var col: i32 = 0;
-        while col < s.cols {
+        while col < s.st.cols {
             let cell = if is_live { screen::pc_unpack(s.cells[row_base + col]) } else { screen::visible_cell(s, col, row) };
             var bg = cell.bg;
             if (cell.attrs & screen::ATTR_INVERSE) != 0 { bg = cell.fg; }
@@ -255,7 +256,7 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
 
             let start_col = col;
             col += 1;
-            while col < s.cols {
+            while col < s.st.cols {
                 let next_cell = if is_live { screen::pc_unpack(s.cells[row_base + col]) } else { screen::visible_cell(s, col, row) };
                 var next_bg = next_cell.bg;
                 if (next_cell.attrs & screen::ATTR_INVERSE) != 0 { next_bg = next_cell.fg; }
@@ -272,15 +273,15 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
     }
 
     // PASS 2: Render glyphs, procedural shapes, and underlines on top of clean backgrounds
-    for row in 0..s.rows {
+    for row in 0..s.st.rows {
         let row_dirty = is_full || (row < s.dirty_rows.len && s.dirty_rows[row] > 0) ||
-                        (m.kind != modes::MODE_NORMAL && row == s.rows - 1);
+                        (m.kind != modes::MODE_NORMAL && row == s.st.rows - 1);
         if !row_dirty { continue; }
 
         let py = title_h + pad_px + row * cell_h;
         let phys_r = if is_live { screen::phys_row(s, row) } else { 0 };
-        let row_base = (phys_r as i64) * s.cols;
-        for col in 0..s.cols {
+        let row_base = (phys_r as i64) * s.st.cols;
+        for col in 0..s.st.cols {
             let cell = if is_live { screen::pc_unpack(s.cells[row_base + col]) } else { screen::visible_cell(s, col, row) };
             if cell.flags == screen::CELL_WIDE_CONT { continue; }
 
@@ -301,24 +302,24 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
     }
 
     // Render active inline images (Sixel and Kitty Graphics)
-    let view_top_abs = if s.alt_screen { 0 } else { s.sb_count - s.view_offset };
-    ffi::render_images(pad_px, title_h, view_top_abs, s.rows, s.cols, cell_w, cell_h);
+    let view_top_abs = if s.st.alt_screen { 0 } else { s.st.sb_count - s.st.view_offset };
+    ffi::render_images(pad_px, title_h, view_top_abs, s.st.rows, s.st.cols, cell_w, cell_h);
 
     if m.kind == modes::MODE_URL {
-        draw_url_labels(m, title_h, pad_px, s.cols, cell_w, cell_h);
-    } else if m.kind == modes::MODE_SEARCH && s.rows > 0 {
+        draw_url_labels(m, title_h, pad_px, s.st.cols, cell_w, cell_h);
+    } else if m.kind == modes::MODE_SEARCH && s.st.rows > 0 {
         let bar_bg: u32 = if m.search_found || m.search_query.len == 0 { 0x1E2A38 } else { 0x4A1E1E };
-        draw_overlay_bar(title_h, pad_px, s.rows - 1, s.cols, cell_w, cell_h, "search: ", m.search_query, 0xEAEAEA, bar_bg);
-    } else if m.kind == modes::MODE_UNICODE && s.rows > 0 {
-        draw_overlay_bar(title_h, pad_px, s.rows - 1, s.cols, cell_w, cell_h, "U+", m.uni_hex, 0xEAEAEA, 0x1E2A38);
+        draw_overlay_bar(title_h, pad_px, s.st.rows - 1, s.st.cols, cell_w, cell_h, "search: ", m.search_query, 0xEAEAEA, bar_bg);
+    } else if m.kind == modes::MODE_UNICODE && s.st.rows > 0 {
+        draw_overlay_bar(title_h, pad_px, s.st.rows - 1, s.st.cols, cell_w, cell_h, "U+", m.uni_hex, 0xEAEAEA, 0x1E2A38);
     }
 
-    if s.cursor_visible && s.view_offset == 0 && m.kind == modes::MODE_NORMAL {
-        let cx_px = pad_px + s.cx * cell_w;
-        let cy_px = title_h + pad_px + s.cy * cell_h;
-        let style = if focused { s.cursor_style } else { config::CURSOR_UNDERLINE };
+    if s.st.cursor_visible && s.st.view_offset == 0 && m.kind == modes::MODE_NORMAL {
+        let cx_px = pad_px + s.st.cx * cell_w;
+        let cy_px = title_h + pad_px + s.st.cy * cell_h;
+        let style = if focused { s.st.cursor_style } else { config::CURSOR_UNDERLINE };
         if style == config::CURSOR_BLOCK {
-            let cell = screen::visible_cell(s, s.cx, s.cy);
+            let cell = screen::visible_cell(s, s.st.cx, s.st.cy);
             let cp = if cell.cp > 0x20 { cell.cp } else { 0 };
             let span: i32 = if cell.width == 2 { 2 } else { 1 };
             ffi::render_cell(cx_px, cy_px, cell_w, cell_h, cp, cfg.palette.bg, cfg.palette.cursor, 0, span);

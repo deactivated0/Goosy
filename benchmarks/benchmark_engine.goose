@@ -54,7 +54,7 @@ fn main() {
     // Benchmark 3: Screen scrolling (50,000 scroll operations)
     let t4 = ffi::time_monotonic_ns();
     for _ in 0..50000 {
-        screen::scroll_up(scr, 0, scr.rows - 1, 1);
+        screen::scroll_up(scr, 0, scr.st.rows - 1, 1);
     }
     let t5 = ffi::time_monotonic_ns();
     let scroll_ms = (t5 - t4) / 1000000;

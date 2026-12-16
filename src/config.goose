@@ -258,8 +258,8 @@ fn parse_text(cfg: Config&, text: const u8[:]) {
 }
 
 fn try_load_path(cfg: Config&, path: const u8[:]) -> bool {
-    var file_buf: u8[32768] = [0; 32768];
-    let n = ffi::file_read(path, file_buf);
+    var file_buf: u8[>..] = [];
+    let n = ffi::file_read_append(path, file_buf);
     if n > 0 {
         parse_text(cfg, file_buf[..n]);
         return true;

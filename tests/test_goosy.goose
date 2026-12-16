@@ -39,12 +39,12 @@ fn test_osc7_and_osc133_prompt_jumps() {
 
     // OSC 7 CWD with percent-encoding
     parser::feed_slice(par, scr, pal, "\x1b]7;file://artix/home/user/my%20dir\x07");
-    assert(scr.cwd.len == 17);
+    assert(scr.st.cwd.len == 17);
 
     // Emit prompts via OSC 133;A and push into scrollback
     parser::feed_slice(par, scr, pal, "\x1b]133;A\x07$ first\r\nout1\r\nout2\r\nout3\r\n\x1b]133;A\x07$ second\r\nout4\r\nout5");
     assert(screen::jump_prev_prompt(scr));
-    assert(scr.view_offset > 0);
+    assert(scr.st.view_offset > 0);
     assert(screen::jump_next_prompt(scr));
 }
 
@@ -145,7 +145,7 @@ fn test_mouse_selection_modes() {
     assert(!screen::is_selected(scr, 6, 4));
 
     // Selection must never alter viewport scroll offset
-    assert(scr.view_offset == 0);
+    assert(scr.st.view_offset == 0);
 }
 
 fn test_shortcuts_and_goosy_ini() {
@@ -253,10 +253,10 @@ fn test_agy_escape_sequences_and_state() {
     assert(c0.ul_style == screen::UL_NONE);
 
     // 2. CSI > 5 u and CSI ? u must NOT jump cursor
-    scr.saved_cx = 50; scr.saved_cy = 20;
-    scr.cx = 5; scr.cy = 2;
+    scr.st.saved_cx = 50; scr.st.saved_cy = 20;
+    scr.st.cx = 5; scr.st.cy = 2;
     parser::feed_slice(par, scr, pal, "\x1b[>5u\x1b[?u");
-    assert(scr.cx == 5 && scr.cy == 2); // Not jumped to 50, 20
+    assert(scr.st.cx == 5 && scr.st.cy == 2); // Not jumped to 50, 20
 
     // 3. OSC 11 background query reply
     scr.reply_buf.clear();
@@ -301,13 +301,13 @@ fn test_rendering_glitches_and_unicode_width() {
     assert(utf8::cell_width(0x2B50) == 2); // ⭐
 
     // 2. Cursor save/restore (ESC 7 / ESC 8) preserves SGR attributes and colors
-    scr.cur_fg = 0x112233;
-    scr.cur_bg = 0x445566;
-    scr.cur_attrs = screen::ATTR_BOLD;
+    scr.st.cur_fg = 0x112233;
+    scr.st.cur_bg = 0x445566;
+    scr.st.cur_attrs = screen::ATTR_BOLD;
     parser::feed_slice(par, scr, pal, "\x1b7\x1b[38;2;255;0;0;48;2;0;255;0;1mTest\x1b8");
-    assert(scr.cur_fg == 0x112233);
-    assert(scr.cur_bg == 0x445566);
-    assert(scr.cur_attrs == screen::ATTR_BOLD);
+    assert(scr.st.cur_fg == 0x112233);
+    assert(scr.st.cur_bg == 0x445566);
+    assert(scr.st.cur_attrs == screen::ATTR_BOLD);
 
     // 3. Wide character boundary integrity
     // Writing 2-column emoji ✨ takes col 0 and 1
@@ -334,9 +334,9 @@ fn test_rendering_glitches_and_unicode_width() {
 
     // 4. Origin mode (DECOM) positioning and clamping
     parser::feed_slice(par, scr, pal, "\x1b[5;15r\x1b[?6h\x1b[1;1H");
-    assert(scr.cy == 4); // Line 1 in origin mode maps to row 4 (0-based)
+    assert(scr.st.cy == 4); // Line 1 in origin mode maps to row 4 (0-based)
     screen::clamp_cursor(scr);
-    assert(scr.cy == 4);
+    assert(scr.st.cy == 4);
 
     // 5. ECMA-48 Repeat character (REP: CSI b)
     parser::feed_slice(par, scr, pal, "\x1b[?6l\x1b[1;24r\x1b[2;1HZ\x1b[4b");
@@ -344,19 +344,19 @@ fn test_rendering_glitches_and_unicode_width() {
         let cz = screen::visible_cell(scr, col as i32, 1);
         assert(cz.cp == 'Z');
     }
-    assert(scr.cx == 5);
+    assert(scr.st.cx == 5);
 
     // 6. ECMA-48 HPR (CSI a) and VPR (CSI e)
     parser::feed_slice(par, scr, pal, "\x1b[1;1H\x1b[3a");
-    assert(scr.cx == 3 && scr.cy == 0);
+    assert(scr.st.cx == 3 && scr.st.cy == 0);
     parser::feed_slice(par, scr, pal, "\x1b[2e");
-    assert(scr.cx == 3 && scr.cy == 2);
+    assert(scr.st.cx == 3 && scr.st.cy == 2);
 
     // 7. ECMA-48 VPA (CSI d) respecting origin mode
     parser::feed_slice(par, scr, pal, "\x1b[?6l\x1b[10d");
-    assert(scr.cy == 9);
+    assert(scr.st.cy == 9);
     parser::feed_slice(par, scr, pal, "\x1b[5;15r\x1b[?6h\x1b[3d");
-    assert(scr.cy == 6);
+    assert(scr.st.cy == 6);
     parser::feed_slice(par, scr, pal, "\x1b[?6l\x1b[1;24r");
 }
 
@@ -372,7 +372,7 @@ fn test_crlf_paste_and_resize_preservation() {
     var pal = colors::default_palette();
     var scr = screen::Screen { .. };
     screen::init(scr, 40, 4, pal.fg, pal.bg, 10, 0);
-    scr.cy = 1;
+    scr.st.cy = 1;
     screen::mark_prompt_row(scr);
     assert(scr.prompt_rows[1] == 1);
 
@@ -396,7 +396,7 @@ fn test_kitty_keyboard_protocol() {
 
     // Set flags to 3
     parser::feed_slice(par, scr, pal, "\x1b[=3u");
-    assert(scr.kitty_keyboard_flags == 3);
+    assert(scr.st.kitty_keyboard_flags == 3);
 
     // Query flags again: now 3
     scr.reply_buf.clear();
@@ -442,17 +442,17 @@ fn test_kitty_keyboard_protocol() {
 
     // Test Kitty Keyboard push, pop, clear mode (mode 3), and DECSTR reset
     parser::feed_slice(par, scr, pal, "\x1b[>1u"); // push 1
-    assert(scr.kitty_keyboard_flags == 1);
-    assert(scr.kitty_keyboard_stack.len == 1);
+    assert(scr.st.kitty_keyboard_flags == 1);
+    assert(scr.st.kitty_keyboard_stack.len == 1);
     parser::feed_slice(par, scr, pal, "\x1b[<1u"); // pop 1
-    assert(scr.kitty_keyboard_flags == 3);
-    assert(scr.kitty_keyboard_stack.len == 0);
+    assert(scr.st.kitty_keyboard_flags == 3);
+    assert(scr.st.kitty_keyboard_stack.len == 0);
     parser::feed_slice(par, scr, pal, "\x1b[=3;3u"); // clear flags 3
-    assert(scr.kitty_keyboard_flags == 0);
+    assert(scr.st.kitty_keyboard_flags == 0);
     parser::feed_slice(par, scr, pal, "\x1b[=1u"); // set flag 1
-    assert(scr.kitty_keyboard_flags == 1);
+    assert(scr.st.kitty_keyboard_flags == 1);
     parser::feed_slice(par, scr, pal, "\x1b[!p"); // DECSTR soft reset
-    assert(scr.kitty_keyboard_flags == 0);
+    assert(scr.st.kitty_keyboard_flags == 0);
 }
 
 fn test_command_output_selection_and_combining() {
@@ -473,8 +473,8 @@ fn test_command_output_selection_and_combining() {
     parser::feed_slice(par, scr, pal, "\r\n\x1b]133;A\x07$ ls\r\nfile1.txt\r\nfile2.txt\r\n\x1b]133;A\x07$ ");
     let ok = screen::select_last_command_output(scr);
     assert(ok);
-    assert(scr.sel_active);
-    assert(scr.sel_mode == screen::SEL_LINE);
+    assert(scr.st.sel_active);
+    assert(scr.st.sel_mode == screen::SEL_LINE);
     var sel_out: u8[>..] = [];
     screen::extract_selection(scr, sel_out);
     assert(sel_out.len > 0);
@@ -488,7 +488,7 @@ fn test_selection_scroll_and_multiscreen() {
 
     // Emit 10 lines of text -> 6 lines in scrollback, 4 lines visible
     parser::feed_slice(par, scr, pal, "line0\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6\r\nline7\r\nline8\r\nline9");
-    assert(scr.sb_count == 6);
+    assert(scr.st.sb_count == 6);
 
     // Initial visible screen has line6 (row 0), line7 (row 1), line8 (row 2), line9 (row 3)
     // Select "line7" on visible row 1:
@@ -503,7 +503,7 @@ fn test_selection_scroll_and_multiscreen() {
 
     // Scroll viewport up by 2:
     screen::scroll_viewport(scr, 2);
-    assert(scr.view_offset == 2);
+    assert(scr.st.view_offset == 2);
     // Now visible row 3 has line7 (row 3 + (6 - 2) = 7)!
     assert(screen::is_selected(scr, 0, 3));
     assert(screen::is_selected(scr, 4, 3));
@@ -519,22 +519,22 @@ fn test_selection_scroll_and_multiscreen() {
     // Alt-screen rectangular resize test:
     // Switch to alt screen
     parser::feed_slice(par, scr, pal, "\x1b[?1049h");
-    assert(scr.alt_screen);
+    assert(scr.st.alt_screen);
     parser::feed_slice(par, scr, pal, "\x1b[1;1HTOPLEFT\x1b[4;1HBOTTOM");
     let c_top = screen::visible_cell(scr, 0, 0);
     assert(c_top.cp == 'T');
 
     // Maximize / resize alt-screen:
     screen::resize(scr, 60, 12);
-    assert(scr.cols == 60 && scr.rows == 12);
+    assert(scr.st.cols == 60 && scr.st.rows == 12);
     let c_top_after = screen::visible_cell(scr, 0, 0);
     assert(c_top_after.cp == 'T'); // text preserved without reflow corruption
 
     // Exit alt screen
     parser::feed_slice(par, scr, pal, "\x1b[?1049l");
-    assert(!scr.alt_screen);
+    assert(!scr.st.alt_screen);
     // Primary scrollback must remain intact
-    assert(scr.sb_count == 6);
+    assert(scr.st.sb_count == 6);
 }
 
 fn test_maximize_restore_preservation() {
@@ -545,19 +545,19 @@ fn test_maximize_restore_preservation() {
 
     // 1. Terminal with 3 lines of output and trailing blank rows
     parser::feed_slice(par, scr, pal, "echo hello\r\nhello\r\n$ ");
-    assert(scr.cy == 2 && scr.cx == 2);
-    assert(scr.sb_count == 0);
+    assert(scr.st.cy == 2 && scr.st.cx == 2);
+    assert(scr.st.sb_count == 0);
     assert(screen::visible_cell(scr, 0, 0).cp == 'e');
     assert(screen::visible_cell(scr, 0, 1).cp == 'h');
     assert(screen::visible_cell(scr, 0, 2).cp == '$');
 
     // Maximize window to 160x50:
     screen::resize(scr, 160, 50);
-    assert(scr.cols == 160 && scr.rows == 50);
+    assert(scr.st.cols == 160 && scr.st.rows == 50);
     // Cursor MUST remain on the prompt line ($ )
-    assert(scr.cy == 2 && scr.cx == 2);
+    assert(scr.st.cy == 2 && scr.st.cx == 2);
     // Content must NOT be duplicated or pushed into scrollback
-    assert(scr.sb_count == 0);
+    assert(scr.st.sb_count == 0);
     assert(screen::visible_cell(scr, 0, 0).cp == 'e');
     assert(screen::visible_cell(scr, 0, 1).cp == 'h');
     assert(screen::visible_cell(scr, 0, 2).cp == '$');
@@ -567,21 +567,21 @@ fn test_maximize_restore_preservation() {
 
     // Restore window back to 80x24:
     screen::resize(scr, 80, 24);
-    assert(scr.cols == 80 && scr.rows == 24);
-    assert(scr.cy == 2 && scr.cx == 2);
-    assert(scr.sb_count == 0);
+    assert(scr.st.cols == 80 && scr.st.rows == 24);
+    assert(scr.st.cy == 2 && scr.st.cx == 2);
+    assert(scr.st.sb_count == 0);
     assert(screen::visible_cell(scr, 0, 0).cp == 'e');
     assert(screen::visible_cell(scr, 0, 1).cp == 'h');
     assert(screen::visible_cell(scr, 0, 2).cp == '$');
 
     // Maximize again: must still be completely stable
     screen::resize(scr, 160, 50);
-    assert(scr.cy == 2 && scr.cx == 2);
-    assert(scr.sb_count == 0);
+    assert(scr.st.cy == 2 && scr.st.cx == 2);
+    assert(scr.st.sb_count == 0);
     assert(screen::visible_cell(scr, 0, 2).cp == '$');
     screen::resize(scr, 80, 24);
-    assert(scr.cy == 2 && scr.cx == 2);
-    assert(scr.sb_count == 0);
+    assert(scr.st.cy == 2 && scr.st.cx == 2);
+    assert(scr.st.sb_count == 0);
 
     // 2. Wrapped command line reflow and cursor tracking
     var wrap_scr = screen::Screen { .. };
@@ -589,18 +589,18 @@ fn test_maximize_restore_preservation() {
     var wrap_par = parser::Parser { .. };
     // Type a 60-character line (wraps across 40 cols: 40 on row 0, 20 on row 1)
     parser::feed_slice(wrap_par, wrap_scr, pal, "012345678901234567890123456789012345678901234567890123456789");
-    assert(wrap_scr.cy == 1 && wrap_scr.cx == 20);
+    assert(wrap_scr.st.cy == 1 && wrap_scr.st.cx == 20);
     assert(wrap_scr.wrapped_rows[0] == 1);
 
     // Maximize to 80 cols: the 60 characters unwrap to fit on row 0!
     screen::resize(wrap_scr, 80, 20);
     assert(wrap_scr.wrapped_rows[0] == 0);
-    assert(wrap_scr.cy == 0 && wrap_scr.cx == 60);
+    assert(wrap_scr.st.cy == 0 && wrap_scr.st.cx == 60);
 
     // Restore to 40 cols: wraps back to 2 rows, cursor at row 1 col 20!
     screen::resize(wrap_scr, 40, 10);
     assert(wrap_scr.wrapped_rows[0] == 1);
-    assert(wrap_scr.cy == 1 && wrap_scr.cx == 20);
+    assert(wrap_scr.st.cy == 1 && wrap_scr.st.cx == 20);
 }
 
 fn test_autoscroll_and_upward_line_selection() {
@@ -642,7 +642,7 @@ fn test_autoscroll_and_upward_line_selection() {
     screen::init(scr, 20, 3, pal.fg, pal.bg, 20, 0);
     var par = parser::Parser { .. };
     parser::feed_slice(par, scr, pal, "aaa\r\nbbb\r\nccc\r\nddd\r\neee\r\nfff");
-    assert(scr.sb_count == 3);
+    assert(scr.st.sb_count == 3);
 
     // Start line selection on bottom live row (abs_line 5 = "fff")
     screen::select_line(scr, 2);
@@ -650,7 +650,7 @@ fn test_autoscroll_and_upward_line_selection() {
 
     // Simulate auto-scrolling up by 3 lines to top of scrollback and dragging onto row 0 (abs_line 0 = "aaa")
     screen::scroll_viewport(scr, 3);
-    assert(scr.view_offset == 3);
+    assert(scr.st.view_offset == 3);
     screen::update_drag_abs(scr, 0, screen::visible_row_to_abs(scr, 0));
     assert(screen::sel_abs_y1(scr) == 0);
 
@@ -807,8 +807,8 @@ fn test_antigravity_link_opening() {
     modes::enter_url_mode(ms, lscr, "sadf");
     assert(ms.kind == modes::MODE_URL);
     assert(ms.url_count == 2);
-    assert(ms.urls[0].url.len == 651);
-    assert(eq_bytes(ms.urls[1].url, "https://example.org/wrapped-check"));
+    assert(modes::url_of_item(ms.urls[0]).len == 651);
+    assert(eq_bytes(modes::url_of_item(ms.urls[1]), "https://example.org/wrapped-check"));
 
     // 5. Hard-wrapped, indented URL fragments as printed by `agy`
     //    ("Please verify your account...": 319-char link split over 4 rows).
@@ -832,7 +832,7 @@ fn test_antigravity_link_opening() {
     modes::enter_url_mode(hms, hscr, "sadf");
     var found_full = false;
     for i in 0..hms.url_count {
-        if hms.urls[i].url.len == 319 { found_full = true; }
+        if modes::url_of_item(hms.urls[i]).len == 319 { found_full = true; }
     }
     assert(found_full);
 }
@@ -848,12 +848,12 @@ fn test_osc_utf8_title_and_zoom_reflow() {
     let seq2 = "\x8b Codex \xe2\x80\x94 Working\xe2\x80\xa6 \xf0\x9f\x9a\x80\x07";
     parser::feed_slice(par, scr, pal, seq1);
     parser::feed_slice(par, scr, pal, seq2);
-    assert(scr.title_dirty);
-    assert(eq_bytes(scr.title, "⠋ Codex — Working… 🚀"));
+    assert(scr.st.title_dirty);
+    assert(eq_bytes(scr.st.title, "⠋ Codex — Working… 🚀"));
 
     // Verify full Braille spinner sequence updates cleanly via OSC 2
     parser::feed_slice(par, scr, pal, "\x1b]2;⠙⠹⠸⠼⠴⠦⠧⠇⠏ Done\x1b\\");
-    assert(eq_bytes(scr.title, "⠙⠹⠸⠼⠴⠦⠧⠇⠏ Done"));
+    assert(eq_bytes(scr.st.title, "⠙⠹⠸⠼⠴⠦⠧⠇⠏ Done"));
 
     // Verify 255-byte title cap never truncates in the middle of a multi-byte UTF-8 sequence
     var long_title: u8[>..] = [];
@@ -862,16 +862,16 @@ fn test_osc_utf8_title_and_zoom_reflow() {
     long_title.append("⠋"); // 3 bytes; byte 254 + 3 = 257 > 255 so '⠋' must be omitted whole
     long_title.push(0x07);
     parser::feed_slice(par, scr, pal, long_title);
-    assert(scr.title.len == 254);
-    assert(scr.title[253] == 'A');
+    assert(scr.st.title.len == 254);
+    assert(scr.st.title[253] == 'A');
 
     // Verify title UTF-8 incremental decode produces expected codepoint count and column width
     var dec = utf8::Decoder { .. };
     var title_cols: i32 = 0;
     var title_len: i32 = 0;
     parser::feed_slice(par, scr, pal, "\x1b]0;⠋ Codex\x07");
-    for i in 0..scr.title.len {
-        let cp, ready = utf8::feed(dec, scr.title[i]);
+    for i in 0..scr.st.title.len {
+        let cp, ready = utf8::feed(dec, scr.st.title[i]);
         if ready {
             title_cols += utf8::cell_width(cp);
             title_len += 1;
@@ -890,22 +890,22 @@ fn test_osc_utf8_title_and_zoom_reflow() {
     screen::init(zscr, 80, 24, pal.fg, pal.bg, 100, 0);
     var zpar = parser::Parser { .. };
     parser::feed_slice(zpar, zscr, pal, "line-one-content-across-columns\r\nprompt> cursor_here");
-    assert(zscr.cy == 1 && zscr.cx == 19);
+    assert(zscr.st.cy == 1 && zscr.st.cx == 19);
 
     // Zoom in: 80x24 -> 53x16
     screen::resize(zscr, 53, 16);
-    assert(zscr.cols == 53 && zscr.rows == 16);
-    assert(zscr.cy >= 0 && zscr.cy < zscr.rows);
-    assert(zscr.cx >= 0 && zscr.cx < zscr.cols);
+    assert(zscr.st.cols == 53 && zscr.st.rows == 16);
+    assert(zscr.st.cy >= 0 && zscr.st.cy < zscr.st.rows);
+    assert(zscr.st.cx >= 0 && zscr.st.cx < zscr.st.cols);
 
     // Zoom out: 53x16 -> 100x30
     screen::resize(zscr, 100, 30);
-    assert(zscr.cols == 100 && zscr.rows == 30);
+    assert(zscr.st.cols == 100 && zscr.st.rows == 30);
 
     // Restore: 100x30 -> 80x24 preserves both lines without duplication or cursor corruption
     screen::resize(zscr, 80, 24);
-    assert(zscr.cols == 80 && zscr.rows == 24);
-    assert(zscr.cy == 1 && zscr.cx == 19);
+    assert(zscr.st.cols == 80 && zscr.st.rows == 24);
+    assert(zscr.st.cy == 1 && zscr.st.cx == 19);
     assert(screen::visible_cell(zscr, 0, 0).cp == 'l');
     assert(screen::visible_cell(zscr, 0, 1).cp == 'p');
     assert(screen::visible_cell(zscr, 0, 2).cp == 0x20);
@@ -922,34 +922,34 @@ fn test_selection_anchoring_output_resize_zoom() {
 
     // Push 14 lines -> sb_cap=8 full, 2 lines dropped; last live lines are row10..row13
     parser::feed_slice(par, scr, pal, "row00\r\nrow01\r\nrow02\r\nrow03\r\nrow04\r\nrow05\r\nrow06\r\nrow07\r\nrow08\r\nrow09\r\nrow10\r\nrow11\r\nrow12\r\nrow13");
-    assert(scr.sb_count == 8);
-    assert(scr.sb_dropped == 2);
+    assert(scr.st.sb_count == 8);
+    assert(scr.st.sb_dropped == 2);
 
     // Select "row11" on visible row 1 (abs_line = 8 + 1 = 9)
     let abs7 = screen::visible_row_to_abs(scr, 1);
     assert(abs7 == 9);
     screen::set_sel_abs(scr, screen::SEL_CHAR, 0, abs7, 4, abs7);
-    let orig_id = scr.sel_id0;
-    assert(orig_id > 0 && scr.sel_id1 == orig_id);
+    let orig_id = scr.st.sel_id0;
+    assert(orig_id > 0 && scr.st.sel_id1 == orig_id);
     screen::extract_selection(scr, out);
     assert(eq_bytes(out, "row11"));
 
     // Scroll away to the very top of scrollback (off-screen from row11)
     screen::scroll_viewport(scr, 8);
-    assert(scr.view_offset == 8);
+    assert(scr.st.view_offset == 8);
     for vr in 0..4 { assert(!screen::is_selected(scr, 0, vr as i32)); }
 
     // Scroll back down to bottom -> original text is STILL highlighted at row 1!
     screen::scroll_viewport(scr, -8);
-    assert(scr.view_offset == 0);
+    assert(scr.st.view_offset == 0);
     assert(screen::is_selected(scr, 0, 1) && screen::is_selected(scr, 4, 1));
-    assert(scr.sel_id0 == orig_id);
+    assert(scr.st.sel_id0 == orig_id);
 
     // Stream 3 more lines (pushes "row11" from abs_line 9 -> 6 in full ring buffer WITHOUT mutating sel_id0!)
     parser::feed_slice(par, scr, pal, "\r\nlineA\r\nlineB\r\nlineC");
-    assert(scr.sel_active);
-    assert(scr.sb_dropped == 5);
-    assert(scr.sel_id0 == orig_id && scr.sel_id1 == orig_id);
+    assert(scr.st.sel_active);
+    assert(scr.st.sb_dropped == 5);
+    assert(scr.st.sel_id0 == orig_id && scr.st.sel_id1 == orig_id);
     assert(screen::sel_abs_y0(scr) == 6 && screen::sel_abs_y1(scr) == 6);
     screen::extract_selection(scr, out);
     assert(eq_bytes(out, "row11"));
@@ -964,19 +964,19 @@ fn test_selection_anchoring_output_resize_zoom() {
     assert(seen_before == '1');
     parser::feed_slice(par, scr, pal, "\r\nmore_out");
     // Now row11 moved to abs_line 5, view_offset incremented to 3 so visible row 0 STILL shows row11!
-    assert(scr.view_offset == 3);
-    assert(scr.sel_id0 == orig_id);
+    assert(scr.st.view_offset == 3);
+    assert(scr.st.sel_id0 == orig_id);
     assert(screen::visible_cell(scr, 4, 0).cp == '1');
     assert(screen::is_selected(scr, 0, 0) && screen::is_selected(scr, 4, 0));
     screen::extract_selection(scr, out);
     assert(eq_bytes(out, "row11"));
 
     // Multi-line selection partially evicted from top stays consistent between highlight & clipboard
-    scr.view_offset = 0;
+    scr.st.view_offset = 0;
     screen::set_sel_abs(scr, screen::SEL_CHAR, 2, 1, 4, 3);
     parser::feed_slice(par, scr, pal, "\r\nx1\r\nx2");
     // 2 more lines dropped -> y0 clamped to (0, 0), y1 resolved to (4, 1) ("row09")
-    assert(scr.sel_active);
+    assert(scr.st.sel_active);
     assert(screen::sel_abs_y0(scr) < 0 && screen::sel_abs_y1(scr) == 1);
     screen::scroll_viewport(scr, 8);
     assert(screen::is_selected(scr, 0, 0) && screen::is_selected(scr, 4, 1) && !screen::is_selected(scr, 0, 2));
@@ -986,14 +986,14 @@ fn test_selection_anchoring_output_resize_zoom() {
     // Evicting past end cancels selection cleanly
     parser::feed_slice(par, scr, pal, "\r\na\r\nb\r\nc\r\nd\r\ne\r\nf");
     assert(!screen::is_selected(scr, 0, 0));
-    assert(!scr.sel_active);
+    assert(!scr.st.sel_active);
 
     // 2. Selection & scrolled viewport survive resize and font zoom reflow
     var rscr = screen::Screen { .. };
     screen::init(rscr, 40, 8, pal.fg, pal.bg, 50, 0);
     var rpar = parser::Parser { .. };
     parser::feed_slice(rpar, rscr, pal, "alpha0\r\nhello-wrapped-token-0123456789 end\r\nbeta1\r\nbeta2\r\nbeta3\r\nbeta4\r\nbeta5\r\nbeta6\r\nbeta7\r\nprompt$ ");
-    assert(rscr.sb_count == 2);
+    assert(rscr.st.sb_count == 2);
     // Scroll up 1 line to look at hello-wrapped-token... on row 0 (abs_line = 1)
     screen::scroll_viewport(rscr, 1);
     assert(screen::visible_cell(rscr, 0, 0).cp == 'h');
@@ -1004,15 +1004,15 @@ fn test_selection_anchoring_output_resize_zoom() {
 
     // Shrink width (zoom in / narrow split): 40x8 -> 16x6
     screen::resize(rscr, 16, 6);
-    assert(rscr.sel_active);
-    assert(rscr.view_offset > 0);
+    assert(rscr.st.sel_active);
+    assert(rscr.st.view_offset > 0);
     assert(screen::visible_cell(rscr, 0, 0).cp == 'h');
     screen::extract_selection(rscr, out);
     assert(eq_bytes(out, "wrapped-token-0123456789"));
 
     // Expand width (zoom out / maximize): 16x6 -> 60x14 preserves selection & text
     screen::resize(rscr, 60, 14);
-    assert(rscr.sel_active);
+    assert(rscr.st.sel_active);
     screen::extract_selection(rscr, out);
     assert(eq_bytes(out, "wrapped-token-0123456789"));
 
@@ -1038,11 +1038,11 @@ fn test_selection_anchoring_output_resize_zoom() {
     parser::feed_slice(wpar, wscr, pal, "\r\nL3\r\nL4\r\nL5"); // shifts "first line" into scrollback (abs 0)
     screen::set_sel_abs(wscr, screen::SEL_CHAR, 0, 0, 4, 0);
     parser::feed_slice(wpar, wscr, pal, "\x1b[2J");
-    assert(wscr.sel_active);
+    assert(wscr.st.sel_active);
     screen::extract_selection(wscr, out);
     assert(eq_bytes(out, "first"));
     parser::feed_slice(wpar, wscr, pal, "\x1b[3J");
-    assert(!wscr.sel_active);
+    assert(!wscr.st.sel_active);
 
     // 4. OSC 133 select_last_command_output uses live cursor even while scrolled up
     var pscr = screen::Screen { .. };
@@ -1061,9 +1061,9 @@ fn test_selection_anchoring_output_resize_zoom() {
     var mpar = parser::Parser { .. };
     parser::feed_slice(mpar, mscr, pal, "top_hdr\r\nreg_row1\r\nreg_row2\r\nreg_row3\r\nbot_ftr");
     screen::set_sel_abs(mscr, screen::SEL_CHAR, 0, 2, 7, 2); // "reg_row2"
-    let reg_id = mscr.sel_id0;
+    let reg_id = mscr.st.sel_id0;
     parser::feed_slice(mpar, mscr, pal, "\x1b[2;4r\x1b[4;1H\n"); // scroll rows 2..4 up by 1
-    assert(mscr.sel_active && mscr.sel_id0 == reg_id);
+    assert(mscr.st.sel_active && mscr.st.sel_id0 == reg_id);
     assert(screen::sel_abs_y0(mscr) == 1);
     assert(screen::is_selected(mscr, 0, 1) && screen::is_selected(mscr, 7, 1));
     screen::extract_selection(mscr, out);
@@ -1091,13 +1091,13 @@ fn test_deep_scrollback_offscreen_persistence() {
         line.append("_payload");
         parser::feed_slice(par, scr, pal, line);
     }
-    assert(scr.sb_count == 1476); // 1500 - 24 live rows = 1476 in scrollback
-    assert(scr.sb_dropped == 0);
+    assert(scr.st.sb_count == 1476); // 1500 - 24 live rows = 1476 in scrollback
+    assert(scr.st.sb_dropped == 0);
 
     // 1. Scroll up to lines 420..422 and select multi-line span across them
     // abs_line 420 at visible row 5 -> view_offset = 1476 - (420 - 5) = 1061
     screen::scroll_viewport(scr, 1061);
-    assert(scr.view_offset == 1061);
+    assert(scr.st.view_offset == 1061);
     assert(screen::visible_cell(scr, 10, 5).cp == '0'); // "deep_line_0420_payload"
     assert(screen::visible_cell(scr, 12, 5).cp == '2');
     assert(screen::visible_cell(scr, 13, 5).cp == '0');
@@ -1106,16 +1106,16 @@ fn test_deep_scrollback_offscreen_persistence() {
     let abs422 = screen::visible_row_to_abs(scr, 7);
     assert(abs420 == 420 && abs422 == 422);
     screen::set_sel_abs(scr, screen::SEL_CHAR, 10, abs420, 13, abs422);
-    let id420 = scr.sel_id0;
-    let id422 = scr.sel_id1;
+    let id420 = scr.st.sel_id0;
+    let id422 = scr.st.sel_id1;
     let expected = "0420_payload\ndeep_line_0421_payload\ndeep_line_0422";
     screen::extract_selection(scr, out);
     assert(eq_bytes(out, expected));
 
     // 2. Scroll completely BEYOND viewport upward to top of scrollback (lines 0..23 visible)
     screen::scroll_viewport(scr, 1000);
-    assert(scr.view_offset == 1476);
-    assert(scr.sel_active && scr.sel_id0 == id420 && scr.sel_id1 == id422);
+    assert(scr.st.view_offset == 1476);
+    assert(scr.st.sel_active && scr.st.sel_id0 == id420 && scr.st.sel_id1 == id422);
     for r in 0..24 {
         assert(!screen::is_selected(scr, 10, r as i32));
     }
@@ -1125,8 +1125,8 @@ fn test_deep_scrollback_offscreen_persistence() {
 
     // 3. Scroll completely BEYOND viewport downward to bottom (live lines 1476..1499 visible)
     screen::scroll_viewport(scr, -2000);
-    assert(scr.view_offset == 0);
-    assert(scr.sel_active && scr.sel_id0 == id420 && scr.sel_id1 == id422);
+    assert(scr.st.view_offset == 0);
+    assert(scr.st.sel_active && scr.st.sel_id0 == id420 && scr.st.sel_id1 == id422);
     for r in 0..24 {
         assert(!screen::is_selected(scr, 10, r as i32));
     }
@@ -1138,14 +1138,14 @@ fn test_deep_scrollback_offscreen_persistence() {
     for i in 1500..1800 {
         parser::feed_slice(par, scr, pal, "\r\nextra_streamed_line");
     }
-    assert(scr.sb_count == 1776);
-    assert(scr.sel_active && scr.sel_id0 == id420 && scr.sel_id1 == id422);
+    assert(scr.st.sb_count == 1776);
+    assert(scr.st.sel_active && scr.st.sel_id0 == id420 && scr.st.sel_id1 == id422);
     screen::extract_selection(scr, out);
     assert(eq_bytes(out, expected));
 
     // Scroll back to abs_line 420 at visible row 5 (view_offset = 1776 - 415 = 1361)
     screen::scroll_viewport(scr, 1361);
-    assert(scr.view_offset == 1361);
+    assert(scr.st.view_offset == 1361);
     assert(!screen::is_selected(scr, 9, 5));
     assert(screen::is_selected(scr, 10, 5) && screen::is_selected(scr, 21, 5));
     assert(screen::is_selected(scr, 0, 6) && screen::is_selected(scr, 21, 6));
@@ -1156,14 +1156,14 @@ fn test_deep_scrollback_offscreen_persistence() {
 
     // 5. Scroll away again, zoom/resize while offscreen, then scroll back -> highlight & clipboard preserved!
     screen::scroll_viewport(scr, -1361);
-    assert(scr.view_offset == 0);
+    assert(scr.st.view_offset == 0);
     screen::resize(scr, 40, 16);
-    assert(scr.sel_active);
+    assert(scr.st.sel_active);
     screen::extract_selection(scr, out);
     assert(eq_bytes(out, expected));
     let new_y420 = screen::sel_abs_y0(scr);
-    assert(new_y420 >= 0 && new_y420 < scr.sb_count);
-    let back_off = scr.sb_count - new_y420;
+    assert(new_y420 >= 0 && new_y420 < scr.st.sb_count);
+    let back_off = scr.st.sb_count - new_y420;
     screen::scroll_viewport(scr, back_off);
     assert(screen::is_selected(scr, 10, 0));
     assert(!screen::is_selected(scr, 9, 0));
@@ -1177,14 +1177,14 @@ fn test_deep_scrollback_offscreen_persistence() {
     parser::feed_slice(ppar, pscr, pal, "L0\r\nL1\r\nL2\r\nL3\r\nL4");
     parser::feed_slice(ppar, pscr, pal, "\x1b[2;4r\x1b[4;1H\n"); // reorders live_line_ids
     parser::feed_slice(ppar, pscr, pal, "\x1b[r\x1b[5;1H\r\ntarget_nonmono\r\na1\r\na2\r\na3\r\na4\r\na5");
-    assert(pscr.sb_count >= 6);
+    assert(pscr.st.sb_count >= 6);
     // Select "target_nonmono" in scrollback even though earlier rows had partial-region IDs
-    let tgt_abs = pscr.sb_count - 1;
+    let tgt_abs = pscr.st.sb_count - 1;
     assert(screen::history_cell(pscr, tgt_abs, 0).cp == 't');
     screen::set_sel_abs(pscr, screen::SEL_CHAR, 0, tgt_abs, 13, tgt_abs);
     screen::scroll_viewport(pscr, 4);
     screen::scroll_viewport(pscr, -4);
-    assert(pscr.sel_active);
+    assert(pscr.st.sel_active);
     screen::extract_selection(pscr, out);
     assert(eq_bytes(out, "target_nonmono"));
 }
@@ -1206,11 +1206,11 @@ fn test_engine_scroll_down_alt_screen_and_live_invalidation() {
         line.append(" payload\r\n");
         parser::feed_slice(p1, s1, pal, line);
     }
-    let abs_live = s1.sb_count + 4;
+    let abs_live = s1.st.sb_count + 4;
     screen::set_sel_abs(s1, screen::SEL_CHAR, 0, abs_live, 13, abs_live);
     var orig: u8[>..] = [];
     screen::extract_selection(s1, orig);
-    assert(s1.sel_active && orig.len > 0);
+    assert(s1.st.sel_active && orig.len > 0);
     parser::feed_slice(p1, s1, pal, "\x1b[2T");
     for n in 19..80 {
         var line: u8[>..] = [];
@@ -1220,33 +1220,33 @@ fn test_engine_scroll_down_alt_screen_and_live_invalidation() {
         line.append("\r\n");
         parser::feed_slice(p1, s1, pal, line);
     }
-    assert(s1.sel_active);
-    assert(!s1.sb_ids_monotonic);
+    assert(s1.st.sel_active);
+    assert(!s1.st.sb_ids_monotonic);
     assert(screen::sel_abs_y0(s1) >= 0);
     screen::extract_selection(s1, out);
     assert(eq_bytes(out, orig));
 
     // Scroll far offscreen below (top of scrollback) and offscreen above (live bottom), then back
     let target_abs = screen::sel_abs_y0(s1);
-    screen::scroll_viewport(s1, s1.sb_count);
-    assert(screen::abs_to_visible_row(s1, target_abs) >= s1.rows);
-    assert(s1.sel_active);
-    screen::scroll_viewport(s1, -s1.sb_count);
+    screen::scroll_viewport(s1, s1.st.sb_count);
+    assert(screen::abs_to_visible_row(s1, target_abs) >= s1.st.rows);
+    assert(s1.st.sel_active);
+    screen::scroll_viewport(s1, -s1.st.sb_count);
     assert(screen::abs_to_visible_row(s1, target_abs) < 0);
-    assert(s1.sel_active);
-    let delta_to_view = s1.sb_count - target_abs + 2;
+    assert(s1.st.sel_active);
+    let delta_to_view = s1.st.sb_count - target_abs + 2;
     screen::scroll_viewport(s1, delta_to_view);
     let vr = screen::abs_to_visible_row(s1, target_abs);
-    assert(vr >= 0 && vr < s1.rows);
+    assert(vr >= 0 && vr < s1.st.rows);
     assert(screen::is_selected(s1, 0, vr) && screen::is_selected(s1, 13, vr));
     screen::extract_selection(s1, out);
     assert(eq_bytes(out, orig));
 
     // 2. Entering and leaving alternate screen (Micro/OpenCode/Antigravity CLI) preserves primary selection
     parser::feed_slice(p1, s1, pal, "\x1b[?1049h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[2JTUI screen\r\n");
-    assert(s1.alt_screen && !s1.sel_active);
+    assert(s1.st.alt_screen && !s1.st.sel_active);
     parser::feed_slice(p1, s1, pal, "\x1b[?1049l");
-    assert(!s1.alt_screen && s1.sel_active);
+    assert(!s1.st.alt_screen && s1.st.sel_active);
     screen::extract_selection(s1, out);
     assert(eq_bytes(out, orig));
 
@@ -1261,27 +1261,27 @@ fn test_engine_scroll_down_alt_screen_and_live_invalidation() {
     parser::feed_slice(p2, s2, pal, "\x1b[?1049h\x1b[2J\x1b[5;1HLine 005: micro text\x1b[12;1Hstatus: idle");
     screen::set_sel_abs(s2, screen::SEL_CHAR, 0, 4, 15, 4);
     screen::extract_selection(s2, out);
-    assert(s2.sel_active && eq_bytes(out, "Line 005: micro"));
+    assert(s2.st.sel_active && eq_bytes(out, "Line 005: micro"));
 
     // Spinner/status bar update on row 11 must NOT clear row 4 selection
     parser::feed_slice(p2, s2, pal, "\x1b[12;9Hspin");
-    assert(s2.sel_active);
+    assert(s2.st.sel_active);
     screen::extract_selection(s2, out);
     assert(eq_bytes(out, "Line 005: micro"));
 
     // Identical repaint over row 4 must NOT clear row 4 selection
     parser::feed_slice(p2, s2, pal, "\x1b[5;1HLine 005: micro text");
-    assert(s2.sel_active && screen::is_selected(s2, 2, 4));
+    assert(s2.st.sel_active && screen::is_selected(s2, 2, 4));
 
     // Scrolling content via CUP overwrite with DIFFERENT text must clear stale highlight
     parser::feed_slice(p2, s2, pal, "\x1b[5;1HLine 055: OTHER TEXT");
-    assert(!s2.sel_active);
+    assert(!s2.st.sel_active);
 
     // 4. DECSET ?1007 alternate scroll mode tracking
     parser::feed_slice(p2, s2, pal, "\x1b[?1007l");
-    assert(!s2.alt_scroll_mode);
+    assert(!s2.st.alt_scroll_mode);
     parser::feed_slice(p2, s2, pal, "\x1b[?1007h");
-    assert(s2.alt_scroll_mode);
+    assert(s2.st.alt_scroll_mode);
 }
 
 fn main() {

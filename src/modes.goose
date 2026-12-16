@@ -21,7 +21,14 @@ struct UrlItem {
     col_start: i32 = 0,
     col_end: i32 = 0,
     label: u8[..4] = "",
-    url: u8[..2048] = "",
+    url_off: i32 = 0,
+    url_len: i32 = 0,
+}
+
+var g_url_buf: u8[>..] = [];
+
+fn url_of_item(u: const UrlItem) -> const u8[:] {
+    return g_url_buf[(u.url_off as i64)..((u.url_off + u.url_len) as i64)];
 }
 
 struct ModeState {
@@ -60,23 +67,23 @@ fn ascii_lower(c: u32) -> u32 {
 fn enter_search(m: ModeState&, s: screen::Screen&) {
     m.kind = MODE_SEARCH;
     m.search_query.clear();
-    m.search_saved_offset = s.view_offset;
+    m.search_saved_offset = s.st.view_offset;
     m.search_found = false;
     m.search_abs_line = screen::total_history_lines(s) - 1;
-    m.search_col = s.cols;
+    m.search_col = s.st.cols;
     m.search_len = 0;
     screen::mark_all_dirty(s);
 }
 
 fn cancel_search(m: ModeState&, s: screen::Screen&) {
     m.kind = MODE_NORMAL;
-    s.view_offset = m.search_saved_offset;
-    s.sel_active = false;
+    s.st.view_offset = m.search_saved_offset;
+    s.st.sel_active = false;
     screen::mark_all_dirty(s);
 }
 
 fn match_at(s: screen::Screen&, abs_line: i32, col: i32, q: const u8[:]) -> bool {
-    if q.len == 0 || col < 0 || col + (q.len as i32) > s.cols { return false; }
+    if q.len == 0 || col < 0 || col + (q.len as i32) > s.st.cols { return false; }
     for i in 0..q.len {
         let cell = screen::history_cell(s, abs_line, col + (i as i32));
         if ascii_lower(cell.cp) != ascii_lower(q[i]) {
@@ -88,17 +95,17 @@ fn match_at(s: screen::Screen&, abs_line: i32, col: i32, q: const u8[:]) -> bool
 
 fn apply_search_highlight(m: ModeState&, s: screen::Screen&) {
     if !m.search_found || m.search_len <= 0 {
-        s.sel_active = false;
+        s.st.sel_active = false;
         screen::mark_all_dirty(s);
         return;
     }
     // Bring matched abs_line into view
-    let top_line = s.sb_count - s.view_offset;
-    if m.search_abs_line < top_line || m.search_abs_line >= top_line + s.rows {
-        var target_off = s.sb_count - m.search_abs_line + (s.rows / 2);
+    let top_line = s.st.sb_count - s.st.view_offset;
+    if m.search_abs_line < top_line || m.search_abs_line >= top_line + s.st.rows {
+        var target_off = s.st.sb_count - m.search_abs_line + (s.st.rows / 2);
         if target_off < 0 { target_off = 0; }
-        if target_off > s.sb_count { target_off = s.sb_count; }
-        s.view_offset = target_off;
+        if target_off > s.st.sb_count { target_off = s.st.sb_count; }
+        s.st.view_offset = target_off;
     }
     screen::set_sel_abs(s, screen::SEL_CHAR, m.search_col, m.search_abs_line, m.search_col + m.search_len - 1, m.search_abs_line);
     screen::mark_all_dirty(s);
@@ -121,7 +128,7 @@ fn search_step(m: ModeState&, s: screen::Screen&, dir: i32, advance: bool) -> bo
 
     if dir < 0 {
         while line >= 0 {
-            var c = if col >= s.cols { s.cols - qlen } else { col };
+            var c = if col >= s.st.cols { s.st.cols - qlen } else { col };
             while c >= 0 {
                 if match_at(s, line, c, m.search_query) {
                     m.search_found = true;
@@ -134,12 +141,12 @@ fn search_step(m: ModeState&, s: screen::Screen&, dir: i32, advance: bool) -> bo
                 c -= 1;
             }
             line -= 1;
-            col = s.cols;
+            col = s.st.cols;
         }
     } else {
         while line < total {
             var c = if col < 0 { 0 } else { col };
-            while c + qlen <= s.cols {
+            while c + qlen <= s.st.cols {
                 if match_at(s, line, c, m.search_query) {
                     m.search_found = true;
                     m.search_abs_line = line;
@@ -163,11 +170,11 @@ fn search_step(m: ModeState&, s: screen::Screen&, dir: i32, advance: bool) -> bo
 fn search_extend_word(m: ModeState&, s: screen::Screen&, whitespace_only: bool) {
     if !m.search_found || m.search_abs_line < 0 { return; }
     var c = m.search_col + m.search_len;
-    if c >= s.cols { return; }
+    if c >= s.st.cols { return; }
 
     // If currently on a separator, consume separators first to reach the next word
     if screen::is_word_sep(screen::history_cell(s, m.search_abs_line, c).cp, whitespace_only) {
-        while c < s.cols && m.search_query.len < 127 &&
+        while c < s.st.cols && m.search_query.len < 127 &&
               screen::is_word_sep(screen::history_cell(s, m.search_abs_line, c).cp, whitespace_only) {
             let cp = screen::history_cell(s, m.search_abs_line, c).cp;
             m.search_query.push(if cp >= 0x20 && cp < 0x7F { cp as! u8 } else { ' ' });
@@ -175,7 +182,7 @@ fn search_extend_word(m: ModeState&, s: screen::Screen&, whitespace_only: bool) 
         }
     }
     // Consume word characters up to the next separator
-    while c < s.cols && m.search_query.len < 127 &&
+    while c < s.st.cols && m.search_query.len < 127 &&
           !screen::is_word_sep(screen::history_cell(s, m.search_abs_line, c).cp, whitespace_only) {
         let cp = screen::history_cell(s, m.search_abs_line, c).cp;
         if cp >= 0x20 && cp < 0x7F {
@@ -215,27 +222,31 @@ fn enter_url_mode(m: ModeState&, s: screen::Screen&, letters: const u8[:]) {
     m.url_count = 0;
     m.url_typed.clear();
     m.url_show_text = false;
+    g_url_buf.clear();
 
     var extracted: u8[>..] = [];
     var tmp: u8[>..] = [];
     var prev_row_wrapped_url = false;
-    for r in 0..s.rows {
+    for r in 0..s.st.rows {
         var c: i32 = 0;
         let cont_from_prev = prev_row_wrapped_url && (r > 0) &&
                              screen::history_is_wrapped(s, screen::visible_row_to_abs(s, r - 1));
-        while c < s.cols && m.url_count < MAX_URLS {
+        while c < s.st.cols && m.url_count < MAX_URLS {
             let cell = screen::visible_cell(s, c, r);
             if cell.link_id > 0 {
                 let lid = cell.link_id;
                 var end_c = c + 1;
-                while end_c < s.cols && screen::visible_cell(s, end_c, r).link_id == lid {
+                while end_c < s.st.cols && screen::visible_cell(s, end_c, r).link_id == lid {
                     end_c += 1;
                 }
                 if screen::get_hyperlink(s, lid, extracted) && extracted.len > 0 {
                     var item = UrlItem { row: r, col_start: c, col_end: end_c - 1, .. };
                     assign_label(item.label, m.url_count, letters);
                     let lim = if extracted.len > 2047 { 2047 } else { extracted.len };
-                    for k in 0..lim { item.url.push(extracted[k]); }
+                    let off = g_url_buf.len;
+                    for k in 0..lim { g_url_buf.push(extracted[k]); }
+                    item.url_off = off as i32;
+                    item.url_len = lim as i32;
                     m.urls[m.url_count] = item;
                     m.url_count += 1;
                 }
@@ -244,14 +255,17 @@ fn enter_url_mode(m: ModeState&, s: screen::Screen&, letters: const u8[:]) {
             }
             if screen::url_at_cell(s, c, r, extracted) && extracted.len >= 8 {
                 var end_c = c + 1;
-                while end_c < s.cols && screen::url_at_cell(s, end_c, r, tmp) {
+                while end_c < s.st.cols && screen::url_at_cell(s, end_c, r, tmp) {
                     end_c += 1;
                 }
                 if !(c == 0 && cont_from_prev) {
                     var item = UrlItem { row: r, col_start: c, col_end: end_c - 1, .. };
                     assign_label(item.label, m.url_count, letters);
                     let lim = if extracted.len > 2047 { 2047 } else { extracted.len };
-                    for k in 0..lim { item.url.push(extracted[k]); }
+                    let off = g_url_buf.len;
+                    for k in 0..lim { g_url_buf.push(extracted[k]); }
+                    item.url_off = off as i32;
+                    item.url_len = lim as i32;
                     m.urls[m.url_count] = item;
                     m.url_count += 1;
                 }
@@ -260,7 +274,7 @@ fn enter_url_mode(m: ModeState&, s: screen::Screen&, letters: const u8[:]) {
             }
             c += 1;
         }
-        prev_row_wrapped_url = (s.cols > 0) && screen::has_url_at(s, s.cols - 1, r);
+        prev_row_wrapped_url = (s.st.cols > 0) && screen::has_url_at(s, s.st.cols - 1, r);
     }
 
     if m.url_count > 0 {

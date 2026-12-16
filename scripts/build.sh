@@ -29,6 +29,6 @@ echo "[goosy] Typechecking Goose sources..."
 goose check goosy.goose
 
 echo "[goosy] Building pure Goose executable..."
-goose build --cc scripts/cc-wrapper.sh -o build/goosy goosy.goose
+goose build -O0 --cc scripts/cc-wrapper.sh -o build/goosy goosy.goose
 
 echo "[goosy] Build succeeded: $ROOT_DIR/build/goosy"

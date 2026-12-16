@@ -35,7 +35,7 @@ fn test_malformed_streams() {
     feed_many(par, scr, pal, garbage[..]);
     // Firmware/console query responses must not break the screen state.
     feed_many(par, scr, pal, "\x1b[?1;2c\x1b[>0;10;1c\x1b]11;rgb:0000/0000/0000\x07\x1b[6n");
-    assert(scr.cols == 80 && scr.rows == 24);
+    assert(scr.st.cols == 80 && scr.st.rows == 24);
 }
 
 fn test_image_decoders() {
@@ -67,8 +67,8 @@ fn test_resource_bounds() {
         i += 1;
     }
     feed_many(par, scr, pal, line[..]);
-    assert(scr.sb_count <= scr.sb_cap_lines);
-    assert(scr.sb_cells.len <= (scr.sb_cap_lines as i64) * (scr.sb_cols as i64));
+    assert(scr.st.sb_count <= scr.st.sb_cap_lines);
+    assert(scr.cells.len <= ((scr.st.sb_cap_lines + scr.st.rows * 2) as i64) * (scr.st.cols as i64));
 
     // URL validation must reject non-http schemes and control characters.
     assert(posix::validate_url("https://example.com/a") != 0);
