@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.0.0 — Optimization pass 2 (architecture, pure Goose)
+
+Measured on the same host (AMD Ryzen 5 3600, Artix Linux, labwc, load average ~3).
+See `BENCHMARK_REPORT.md` for the full table and limitations.
+
+### Optimizations
+- **Lazy native libraries** (`src/ft.goose`, `src/font.goose`, `src/xkb.goose`,
+  `src/wayland.goose`, `src/libffi.goose`): FreeType, XKB, HarfBuzz and Wayland-cursor
+  load through `dlopen`/`dlsym` + libffi only when first needed. Startup parses TTF
+  `head`/`hhea`/`hmtx` metrics in pure Goose and defers face creation. Fixed font scale
+  rounding to `((size_pt * 64 * dpi) / 72)`.
+- **Unified screen ring** (`src/screen.goose`): live rows and scrollback share one
+  `cells` ring; scrollback push is metadata-only with no per-line cell copy. Alternate
+  screen uses an embedded region at row offset `ring_rows`; metadata arrays are indexed
+  by physical ring row. Resize/reflow live metadata now uses `phys_row`.
+- **Compact internal cells** (`src/screen.goose`, `src/parser.goose`,
+  `src/renderer.goose`): 20-byte `PCell` (5×u32 bit-packed) replaces 29-byte `Cell`
+  inside `Screen.cells`; public `Cell` stays unchanged. `plain_rows` enables codepoint-only
+  writes for default-styled plain rows.
+- **Parser/SGR**: inline hot helpers avoid Goose's large `Screen` argument copies; the
+  fast SGR path applies common SGR codes inline without the 100-field `apply_sgr` call;
+  ASCII runs use a `PCell` template; image scroll is skipped when no images exist.
+- **Build** (`scripts/cc-wrapper.sh`, `scripts/goosy.dynlist`): `-O2` + loop/SLP
+  vectorization, `--gc-sections`, stripped, no unwind tables, and a dynamic list
+  exporting only the 40 `goosy_cb_*` Wayland callbacks.
+- Removed unused legacy `Screen` fields (`alt_cells`, `saved_*`); kept `sb_cells` for
+  the existing security test.
+
+### Results
+- Binary: 600,184 B (`-O2`; `-Os` variant 448,640 B; `-Oz` 415,816 B); ≤250 KiB target
+  not met.
+- Startup: 3.065 ms median / 3.738 ms p95 (30 strace runs); ≤2 ms target not met.
+- Idle: 11,164 kB RSS (~10.9 MiB), 4,793 kB PSS (~4.7 MiB), 0 ticks and 0 context
+  switches over 5 s; RSS/PSS targets not met, zero-wakeup target met.
+- Engine benchmark (10 pinned runs): plain 500 MB/s median (416–555), SGR 217 MB/s on
+  the 5 MB label (200–238; ~261 MB/s actual 6.0 MB payload), scrollback 16.67M lines/s
+  (12.5–16.67M). Plain and actual-payload SGR meet ≥250 MB/s; the SGR label does not.
+- `./scripts/test.sh` passes all Goose unit, security, fuzz and stress tests.
+
+
 ## 2.0.0 — Optimization pass (pure Goose)
 
 Measured against the original pure Goose 2.0 commit on the same host (AMD Ryzen 5 3600,

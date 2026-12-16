@@ -702,6 +702,7 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                 attrs: s.cur_attrs, width: 1, flags: 0,
                 ul_style: s.cur_ul_style, ul_color: s.cur_ul_color, link_id: s.cur_link_id,
             };
+            var cell_pc = screen::pc_from_cell(cell_tmpl);
             var cx = s.cx;
             var wrap = s.wrap_pending;
             var last_ch = p.last_char;
@@ -709,6 +710,10 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
             var cur_pr = screen::phys_row(s, s.cy);
             var cur_base = (cur_pr as i64) * cols;
             var row_marked = false;
+            var default_style = cell_tmpl.combining == 0 && cell_tmpl.width == 1 && cell_tmpl.flags == 0 &&
+                cell_tmpl.attrs == 0 && cell_tmpl.ul_style == 0 && cell_tmpl.ul_color == 0 && cell_tmpl.link_id == 0 &&
+                cell_tmpl.fg == s.default_fg && cell_tmpl.bg == s.default_bg;
+            var row_plain = cur_pr >= 0 && cur_pr < s.plain_rows.len && s.plain_rows[cur_pr] != 0;
             while i < n {
                 let b = data[i];
                 if b >= 0x20 && b < 0x7F {
@@ -722,6 +727,7 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                             cur_pr = screen::phys_row(s, s.cy);
                             cur_base = (cur_pr as i64) * cols;
                             row_marked = false;
+                            row_plain = cur_pr >= 0 && cur_pr < s.plain_rows.len && s.plain_rows[cur_pr] != 0;
                         }
                     }
                     if !row_marked {
@@ -736,20 +742,35 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                     let room = cols - cx;
                     if run > room { run = room; }
                     var k: i64 = 0;
-                    while k < run {
-                        let c = data[i + k];
-                        if c < 0x20 || c >= 0x7F { break; }
-                        let idx = cur_base + cx + k;
-                        if has_wide {
-                            let old_cell = s.cells[idx];
-                            if old_cell.flags != 0 || old_cell.width == 2 {
-                                screen::clean_wide_boundary(s, cur_base, cx + (k as i32));
-                            }
+                    if row_plain && default_style {
+                        while k < run {
+                            let c = data[i + k];
+                            if c < 0x20 || c >= 0x7F { break; }
+                            let oldw = s.cells[cur_base + cx + k].w0;
+                            s.cells[cur_base + cx + k].w0 = (oldw & 0xFFE00000) | (c as u32);
+                            last_ch = c as u32;
+                            k += 1;
                         }
-                        cell_tmpl.cp = c as u32;
-                        s.cells[idx] = cell_tmpl;
-                        last_ch = c as u32;
-                        k += 1;
+                    } else {
+                        while k < run {
+                            let c = data[i + k];
+                            if c < 0x20 || c >= 0x7F { break; }
+                            let idx = cur_base + cx + k;
+                            if has_wide && !row_plain {
+                                let old_cell = s.cells[idx];
+                                if screen::pc_flags(old_cell) != 0 || screen::pc_width(old_cell) == 2 {
+                                    screen::clean_wide_boundary(s, cur_base, cx + (k as i32));
+                                }
+                            }
+                            cell_pc.w0 = (cell_pc.w0 & 0xFFE00000) | (c as u32);
+                            s.cells[idx] = cell_pc;
+                            last_ch = c as u32;
+                            k += 1;
+                        }
+                        if row_plain && k > 0 {
+                            row_plain = false;
+                            if cur_pr >= 0 && cur_pr < s.plain_rows.len { s.plain_rows[cur_pr] = 0; }
+                        }
                     }
                     i += k;
                     cx += k as i32;
@@ -773,6 +794,7 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                     cur_pr = screen::phys_row(s, s.cy);
                     cur_base = (cur_pr as i64) * cols;
                     row_marked = false;
+                    row_plain = cur_pr >= 0 && cur_pr < s.plain_rows.len && s.plain_rows[cur_pr] != 0;
                     continue;
                 }
                 break;
@@ -820,7 +842,103 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                     p.next_is_sub = false;
                     p.private_prefix = 0;
                     p.intermediate = 0;
-                    apply_sgr(p, s, pal);
+                    {
+
+    if p.param_count == 0 {
+        s.cur_fg = pal.fg; s.cur_bg = pal.bg; s.cur_attrs = 0;
+        s.cur_ul_style = screen::UL_NONE; s.cur_ul_color = 0;
+        return;
+    }
+
+    var sgi: i32 = 0;
+    while sgi < p.param_count {
+        let code = p.params[sgi];
+        match code {
+            0 => {
+                s.cur_fg = pal.fg; s.cur_bg = pal.bg; s.cur_attrs = 0;
+                s.cur_ul_style = screen::UL_NONE; s.cur_ul_color = 0;
+            },
+            1 => { s.cur_attrs = s.cur_attrs | screen::ATTR_BOLD; },
+            2 => { s.cur_attrs = s.cur_attrs | screen::ATTR_DIM; },
+            3 => { s.cur_attrs = s.cur_attrs | screen::ATTR_ITALIC; },
+            4 => {
+                if sgi + 1 < p.param_count && p.is_subparam[sgi + 1] && (p.params[sgi + 1] >= 0 && p.params[sgi + 1] <= 5) {
+                    let sub = p.params[sgi + 1];
+                    if sub == 0 {
+                        s.cur_attrs = s.cur_attrs & ~screen::ATTR_UNDERLINE;
+                        s.cur_ul_style = screen::UL_NONE;
+                    } else {
+                        s.cur_attrs = s.cur_attrs | screen::ATTR_UNDERLINE;
+                        s.cur_ul_style = sub as! u8;
+                    }
+                    sgi += 1;
+                } else {
+                    s.cur_attrs = s.cur_attrs | screen::ATTR_UNDERLINE;
+                    s.cur_ul_style = screen::UL_SINGLE;
+                }
+            },
+            5, 6 => { s.cur_attrs = s.cur_attrs | screen::ATTR_BLINK; },
+            7 => { s.cur_attrs = s.cur_attrs | screen::ATTR_INVERSE; },
+            8 => { s.cur_attrs = s.cur_attrs | screen::ATTR_HIDDEN; },
+            9 => { s.cur_attrs = s.cur_attrs | screen::ATTR_STRIKE; },
+            22 => { s.cur_attrs = s.cur_attrs & ~(screen::ATTR_BOLD | screen::ATTR_DIM); },
+            23 => { s.cur_attrs = s.cur_attrs & ~screen::ATTR_ITALIC; },
+            24 => {
+                s.cur_attrs = s.cur_attrs & ~screen::ATTR_UNDERLINE;
+                s.cur_ul_style = screen::UL_NONE;
+                s.cur_ul_color = 0;
+            },
+            25 => { s.cur_attrs = s.cur_attrs & ~screen::ATTR_BLINK; },
+            27 => { s.cur_attrs = s.cur_attrs & ~screen::ATTR_INVERSE; },
+            28 => { s.cur_attrs = s.cur_attrs & ~screen::ATTR_HIDDEN; },
+            29 => { s.cur_attrs = s.cur_attrs & ~screen::ATTR_STRIKE; },
+            30..38 => { s.cur_fg = pal.ansi[code - 30]; },
+            39 => { s.cur_fg = pal.fg; },
+            40..48 => { s.cur_bg = pal.ansi[code - 40]; },
+            49 => { s.cur_bg = pal.bg; },
+            58 => {
+                if sgi + 2 < p.param_count && p.params[sgi + 1] == 5 {
+                    s.cur_ul_color = colors::resolve_256(pal, p.params[sgi + 2]);
+                    sgi += 2;
+                } else if sgi + 4 < p.param_count && p.params[sgi + 1] == 2 {
+                    if sgi + 5 < p.param_count && p.is_subparam[sgi + 1] && p.is_subparam[sgi + 2] {
+                        s.cur_ul_color = colors::pack_rgb(p.params[sgi + 3] as u32, p.params[sgi + 4] as u32, p.params[sgi + 5] as u32);
+                        sgi += 5;
+                    } else {
+                        s.cur_ul_color = colors::pack_rgb(p.params[sgi + 2] as u32, p.params[sgi + 3] as u32, p.params[sgi + 4] as u32);
+                        sgi += 4;
+                    }
+                }
+            },
+            59 => {
+                s.cur_ul_color = 0;
+            },
+            90..98 => { s.cur_fg = pal.ansi[code - 90 + 8]; },
+            100..108 => { s.cur_bg = pal.ansi[code - 100 + 8]; },
+            38, 48 => {
+                let is_fg = (code == 38);
+                if sgi + 2 < p.param_count && p.params[sgi + 1] == 5 {
+                    let rgb = colors::resolve_256(pal, p.params[sgi + 2]);
+                    if is_fg { s.cur_fg = rgb; } else { s.cur_bg = rgb; }
+                    sgi += 2;
+                } else if sgi + 4 < p.param_count && p.params[sgi + 1] == 2 {
+                    if sgi + 5 < p.param_count && p.is_subparam[sgi + 1] && p.is_subparam[sgi + 2] {
+                        let rgb = colors::pack_rgb(p.params[sgi + 3] as u32, p.params[sgi + 4] as u32, p.params[sgi + 5] as u32);
+                        if is_fg { s.cur_fg = rgb; } else { s.cur_bg = rgb; }
+                        sgi += 5;
+                    } else {
+                        let rgb = colors::pack_rgb(p.params[sgi + 2] as u32, p.params[sgi + 3] as u32, p.params[sgi + 4] as u32);
+                        if is_fg { s.cur_fg = rgb; } else { s.cur_bg = rgb; }
+                        sgi += 4;
+                    }
+                }
+            },
+            _ => {},
+        }
+        sgi += 1;
+    }
+
+                    }
                     j += 1;
                     ok = true;
                     break;

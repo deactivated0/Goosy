@@ -147,7 +147,7 @@ fn sixel_decode(data: const u8[:], col: i32, abs_row: i32, cell_w: i32, cell_h: 
 fn kitty_graphics(data: const u8[:], col: i32, abs_row: i32, cell_w: i32, cell_h: i32) -> i32 {
     return image::kitty_graphics(data, col, abs_row, cell_w, cell_h);
 }
-fn image_scroll(evicted_lines: i32) { image::scroll(evicted_lines); }
+inline fn image_scroll(evicted_lines: i32) { if image::has_any() { image::scroll(evicted_lines); } }
 fn image_clear() { image::clear(); }
 
 fn env_get(name: const u8[:], out_buf: u8[:]) -> i64 { return posix::env_get(name, out_buf); }

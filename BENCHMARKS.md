@@ -12,41 +12,41 @@
 - **RAM**: 24 GB
 - **Target Performance Reference**: Foot 1.28.0
 
-## Optimization Pass Results (2026-12-15)
+## Optimization Pass 2 Results (2026-12-16)
 
-Same-host before/after with `benchmarks/benchmark_engine.goose` (10 interleaved runs,
-host load average ~4–12):
+Same-host before/after with `benchmarks/benchmark_engine.goose` (10 runs pinned to one
+CPU core, host load average ~3):
 
-| Metric | Original 2.0 | Optimized 2.0 | Target |
+| Metric | Previous pass (`8b0e9e4`) | Current pass | Target |
 |:---|:---:|:---:|:---:|
-| Binary size | 526,616 B | **387,200 B** | ≤400 KB (met) |
-| Startup median / p95 (30 runs, strace) | 5.406 / 6.350 ms | 5.560 / 7.916 ms¹ | ≤2 ms (not met) |
-| Idle RSS | ~11.4–11.7 MB | **~10.5–11.0 MB** | ≤7 MB (not met) |
-| Idle PSS | ~4.3–4.7 MB | **~4.0–4.5 MB** | ≤3 MB (not met) |
+| Binary size | 387,200 B | **600,184 B** (`-O2`; `-Os` 448,640 B; `-Oz` 415,816 B) | ≤250 KiB (not met) |
+| Startup median / p95 (30 runs, strace) | 5.560 / 7.916 ms | **3.065 / 3.738 ms**¹ | ≤2 ms (not met) |
+| Idle RSS | ~10.8 MB | **11,164 kB (~10.9 MiB)** | ≤5 MB (not met) |
+| Idle PSS | ~4.3 MB | **4,793 kB (~4.7 MiB)** | ≤2 MB (not met) |
 | Idle CPU | 0 ticks | **0 ticks / 5 s, 0 ctx switches** | 0% (met) |
-| Plain throughput | 75.5 MB/s | **95.0 MB/s** (90–102; 119–142 at light load) | ≥200 MB/s (not met) |
-| SGR throughput | 56.0 MB/s | **88.0 MB/s** (86–94; 90–125 at light load)² | ≥200 MB/s (not met) |
-| Scrollback | 1.62M lines/s | **1.70M lines/s** (1.32–2.00M) | — |
+| Plain throughput | 95.0 MB/s | **500 MB/s** (416–555) | ≥250 MB/s (met) |
+| SGR throughput | 88.0 MB/s | **217 MB/s label** (200–238); **~261 MB/s actual payload**² | ≥250 MB/s (label not met; actual met) |
+| Scrollback | 1.70M lines/s | **16.67M lines/s** (12.5–16.67M) | — |
 
-¹ 30-run test at load average 11.92; isolated 10-run runs were ~5.0 vs ~5.2 ms.
-² Benchmark label is 5 MB; SGR payload is actually 6.0 MB per pass (~106 MB/s equivalent).
+¹ 30-run strace `execve` → first Wayland `sendmsg`; min 2.926 ms, max 5.488 ms.
+² Benchmark label is 5 MB; SGR payload is actually 6.0 MB per pass.
 Foot, Alacritty, Kitty and Konsole were not installed, so no new competitor runs were
 made. See `BENCHMARK_REPORT.md` for optimization details and bottlenecks.
 
 ## Current Goosy 2.0 (pure Goose)
 
-Measured on 2026-12-15 from `build/goosy` (387,200 bytes stripped, no C bridge):
+Measured on 2026-12-16 from `build/goosy` (600,184 bytes stripped, no C bridge):
 
 | Metric | Target | Result | Method |
 |:---|:---:|:---:|:---|
-| Binary size | ≤ 400 KB | **387,200 B** (378 KiB) | stripped `build/goosy` |
-| Idle RSS | ≤ 7 MB | **~10.8 MB** (10,756–11,220 KB) | `/proc/$PID/smaps` after 2 s settle |
-| Idle PSS | ≤ 3 MB | **~4.3 MB** (4,118–4,552 KB) | `/proc/$PID/smaps` after 2 s settle |
-| Idle CPU (5 s) | 0% | **0 ticks; 0 ctx switches** | `/proc/$PID/stat` and `status` |
-| Cold startup (30 runs) | ≤ 2 ms | **5.56 ms median** (p95 7.92 ms) | strace `execve` → first Wayland `sendmsg`, load ~12 |
-| Plain throughput | ≥ 200 MB/s | **95 MB/s** (90–102 heavy load; 119–142 light load) | 10 interleaved 5 MB engine runs |
-| SGR throughput | ≥ 200 MB/s | **88 MB/s** (86–94 heavy load; 90–125 light load) | 10 interleaved engine runs; 6.0 MB actual payload |
-| Scrollback | — | **1.70M lines/s** (1.32M–2.00M) | 50,000-line engine benchmark |
+| Binary size | ≤ 250 KiB | **600,184 B** (`-O2`; `-Os` 448,640 B) | stripped `build/goosy` |
+| Idle RSS | ≤ 5 MB | **~10.9 MB** (11,164 kB) | `/proc/$PID/status` after 1 s settle |
+| Idle PSS | ≤ 2 MB | **~4.7 MB** (4,793 kB) | `/proc/$PID/smaps_rollup` after 1 s settle |
+| Idle CPU (5 s) | 0% | **0 ticks; 0 ctx switches** | `/proc/$PID/stat` over 5 s |
+| Cold startup (30 runs) | ≤ 2 ms | **3.065 ms median** (p95 3.738 ms) | strace `execve` → first Wayland `sendmsg` |
+| Plain throughput | ≥ 250 MB/s | **500 MB/s** (416–555) | 10 pinned 5 MB engine runs |
+| SGR throughput | ≥ 250 MB/s | **217 MB/s label** (~261 MB/s actual 6.0 MB payload) | 10 pinned engine runs |
+| Scrollback | — | **16.67M lines/s** (12.5–16.67M) | 50,000-line engine benchmark |
 
 ## Historical Goosy 0.2 and Competitors
 
@@ -58,7 +58,7 @@ end-to-end streaming with `\033[c` drain synchronization.
 
 | Terminal | Backend / Language | Binary Size | Cold Startup | Idle RSS | Idle PSS | Idle CPU (2 s) | Throughput |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Goosy 2.0** | Pure Goose (wl_shm software) | **378 KiB** | 5.56 ms* | **~10.8 MB** | **~4.3 MB** | **0 ticks** | 95 MB/s* |
+| **Goosy 2.0** | Pure Goose (wl_shm software) | **586 KiB** | 3.07 ms* | **~10.9 MB** | **~4.7 MB** | **0 ticks** | 500 MB/s* |
 | Goosy 0.2 (Pixman) | Goose + C99 Bridge | 0.39 MB | 31.7 ms | 32.2 MB (18.6 quiet) | 21.4 MB | 0 ticks | 55.6 MB/s |
 | Goosy 0.2 (OpenGL) | Goose + C99 Bridge | 0.39 MB | 113.8 ms | 81.1 MB | 67.1 MB | 0 ticks | 56.8 MB/s |
 | Goosy 0.2 (Vulkan) | Goose + C99 Bridge | 0.39 MB | 63.7 ms | 42.1 MB | 27.5 MB | 0 ticks | 52.1 MB/s |
@@ -87,15 +87,15 @@ the cross-terminal matrix above uses the full saved JSON run (`32.2 MB`).
 
 | Metric | Goosy 0.2 | Goosy 2.0 |
 | :--- | :---: | :---: |
-| Plain ASCII Streaming (5 MB) | 54.0 MB/s | **95 MB/s** (median) |
-| SGR Truecolor Streaming (5 MB) | 104.0 MB/s | **88 MB/s** (median; 6.0 MB actual payload) |
-| O(1) Circular Scrollback (50k lines) | 438,596 lines/s | **1.70M lines/s** (median) |
+| Plain ASCII Streaming (5 MB) | 54.0 MB/s | **500 MB/s** (median) |
+| SGR Truecolor Streaming (5 MB) | 104.0 MB/s | **217 MB/s label** (~261 MB/s actual 6.0 MB payload) |
+| O(1) Circular Scrollback (50k lines) | 438,596 lines/s | **16.67M lines/s** (median) |
 | PTY Round-Trip | 2.0–3.0 ms | covered by pure Goose tests |
 | Renderer Probe | Vulkan/OpenGL/Pixman passed | Pixman pure Goose only |
 
-Goosy 2.0 engine numbers vary with host load (load average ≈4–12 during measurement).
-Observed ranges: plain 90–102 MB/s heavy load (119–142 light), SGR 86–94 MB/s heavy load
-(90–125 light), scrollback 1.32M–2.00M lines/s heavy load (2.17M–2.94M light).
+Goosy 2.0 engine numbers vary with host load (load average ≈3 during measurement).
+Observed ranges: plain 416–555 MB/s, SGR 200–238 MB/s on the 5 MB label, scrollback
+12.5M–16.67M lines/s.
 
 ## Engine Test Suite (`tests/test_goosy.goose`, `tests/test_security_goose.goose`)
 

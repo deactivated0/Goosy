@@ -86,7 +86,7 @@ Merged results from the current Goosy 2.0 run and the saved historical 0.2 matri
 
 | Terminal Emulator | Backend | Binary Size | Cold Startup | Steady Idle RSS | Idle PSS | Idle CPU (2 s) | Throughput |
 |:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Goosy 2.0 (pure Goose, optimized)** | Pure Goose / shm | **378 KiB** | **5.56 ms**¹ | **~10.8 MB** | **~4.3 MB** | **0 ticks (0%)** | **95 MB/s**² |
+| **Goosy 2.0 (pure Goose, optimized)** | Pure Goose / shm | **586 KiB** | **3.07 ms**¹ | **~10.9 MB** | **~4.7 MB** | **0 ticks (0%)** | **500 MB/s**² |
 | Goosy 0.2 (Pixman) | C99 + Pixman | 0.39 MB | 31.7 ms | 32.2 MB (18.6 quiet) | 21.4 MB | 0 ticks | 55.6 MB/s³ |
 | Goosy 0.2 (OpenGL) | C99 + EGL/GLES | 0.39 MB | 113.8 ms | 81.1 MB | 67.1 MB | 0 ticks | 56.8 MB/s³ |
 | Goosy 0.2 (Vulkan) | C99 + Vulkan | 0.39 MB | 63.7 ms | 42.1 MB | 27.5 MB | 0 ticks | 52.1 MB/s³ |
@@ -95,17 +95,17 @@ Merged results from the current Goosy 2.0 run and the saved historical 0.2 matri
 | Kitty | Python + C + OpenGL | 0.10 MB* | 314.2 ms | 124.7 MB | 104.7 MB | 0 ticks | 80.1 MB/s³ |
 | Konsole | C++ / Qt6 | 0.05 MB* | 289.3 ms | 100.1 MB | 69.7 MB | 0 ticks | 27.0 MB/s³ |
 
-¹ Goosy 2.0 startup is strace time from `execve` to the first Wayland `sendmsg` (30-run median at load average ~12; p95 7.92 ms; isolated runs ~5.0 ms). Rows marked ³ use the historical median of 5 cold runs spawning `true`, so the startup numbers use different methods.
-² Goosy 2.0 throughput is the 5 MB in-repo engine benchmark (10-run interleaved median 95 MB/s, 90–102 MB/s at heavy load and 119–142 MB/s at lighter load). Rows marked ³ use 10 MB verified end-to-end streaming with `\033[c` drain synchronization.
+¹ Goosy 2.0 startup is strace time from `execve` to the first Wayland `sendmsg` (30-run median 3.07 ms; p95 3.74 ms). Rows marked ³ use the historical median of 5 cold runs spawning `true`, so the startup numbers use different methods.
+² Goosy 2.0 throughput is the 5 MB in-repo engine benchmark (10-run pinned median 500 MB/s plain, 416–555 MB/s; SGR 217 MB/s on the 5 MB label, ~261 MB/s actual 6.0 MB payload). Rows marked ³ use 10 MB verified end-to-end streaming with `\033[c` drain synchronization.
 \* Kitty and Konsole binary sizes are launcher stubs; their runtime libraries are much larger.
 
-Optimization pass results: binary 387,200 B (≤400 KB target met), idle CPU 0 ticks/5 s with no idle wakeups, plain 95 MB/s median (linefeed/scrollback copy bound), SGR 88 MB/s median (6.0 MB actual payload per 5 MB label), scrollback 1.70M lines/s. Startup (~5.6 ms strace median), idle RSS (~10.8 MB) and idle PSS (~4.3 MB) targets are not met; full before/after table, methods and bottlenecks are in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
+Optimization pass 2 results: binary 600,184 B (`-O2`; `-Os` 448,640 B; ≤250 KiB target not met), idle CPU 0 ticks/5 s with no idle wakeups, plain 500 MB/s median (≥250 MB/s target met), SGR 217 MB/s on the 5 MB label (~261 MB/s actual 6.0 MB payload), scrollback 16.67M lines/s. Startup (3.07 ms strace median), idle RSS (~10.9 MB) and idle PSS (~4.7 MB) targets are not met; full before/after table, methods and bottlenecks are in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
 
 ### Microbenchmarks
 
-- 📜 **O(1) Circular Scrollback**: **1.70M lines/s** (50,000 line scrollback operations; 1.32M–2.00M observed).
-- ⚡ **Plain ASCII Streaming**: **95 MB/s** median (90–102 MB/s; 5 MB sequential parsing).
-- 🎨 **SGR Truecolor Streaming**: **88 MB/s** median (86–94 MB/s; 6.0 MB actual payload per 5 MB label).
+- 📜 **O(1) Circular Scrollback**: **16.67M lines/s** (50,000 line scrollback operations; 12.5M–16.67M observed).
+- ⚡ **Plain ASCII Streaming**: **500 MB/s** median (416–555 MB/s; 5 MB sequential parsing).
+- 🎨 **SGR Truecolor Streaming**: **217 MB/s** median on the 5 MB label (~261 MB/s actual 6.0 MB payload).
 - 🖼️ **Software Rendering**: direct Pixman FFI from Goose with damage-rectangle union.
 
 ---

@@ -4,20 +4,104 @@ namespace xkb;
 
 import src.sys;
 
-extern "xkbcommon" {
-    fn xkb_context_new(flags: i32) -> u64;
-    fn xkb_context_unref(ctx: u64);
-    fn xkb_keymap_new_from_string(ctx: u64, s: u64, format: i32, flags: i32) -> u64;
-    fn xkb_keymap_unref(map: u64);
-    fn xkb_state_new(map: u64) -> u64;
-    fn xkb_state_unref(state: u64);
-    fn xkb_state_update_mask(state: u64, dep: u32, lat: u32, locked: u32,
-                             dep_layout: u32, lat_layout: u32, locked_layout: u32) -> i32;
-    fn xkb_state_key_get_one_sym(state: u64, key: u32) -> u32;
-    fn xkb_state_key_get_utf8(state: u64, key: u32, buf: u8 &, size: u64) -> i32;
-    fn xkb_state_mod_index_is_active(state: u64, idx: u32, kind: i32) -> i32;
-    fn xkb_keymap_mod_get_index(map: u64, name: const u8 &) -> u32;
+// xkbcommon is loaded on the first keymap event, after the Wayland socket is up.
+import src.libffi;
+
+extern "libc.so.6" {
+    fn dlopen(file: u64, flags: i32) -> u64;
+    fn dlsym(h: u64, sym: u64) -> u64;
+    fn free(p: u64);
+    fn calloc(n: u64, sz: u64) -> u64;
 }
+
+var g_xh: u64 = 0;
+var g_context_new: u64 = 0;
+var g_context_unref: u64 = 0;
+var g_keymap_new: u64 = 0;
+var g_keymap_unref: u64 = 0;
+var g_state_new: u64 = 0;
+var g_state_unref: u64 = 0;
+var g_update_mask: u64 = 0;
+var g_get_one_sym: u64 = 0;
+var g_get_utf8: u64 = 0;
+var g_mod_active: u64 = 0;
+var g_mod_index: u64 = 0;
+
+fn xsym(name: const u8[:]) -> u64 {
+    let c = sys::cstr_alloc(name);
+    let p = dlsym(g_xh, c);
+    free(c);
+    return p;
+}
+fn ensure_xkb() -> bool {
+    if g_xh != 0 { return g_context_new != 0; }
+    let c = sys::cstr_alloc("libxkbcommon.so.0");
+    g_xh = dlopen(c, 2);
+    free(c);
+    if g_xh == 0 { return false; }
+    g_context_new = xsym("xkb_context_new");
+    g_context_unref = xsym("xkb_context_unref");
+    g_keymap_new = xsym("xkb_keymap_new_from_string");
+    g_keymap_unref = xsym("xkb_keymap_unref");
+    g_state_new = xsym("xkb_state_new");
+    g_state_unref = xsym("xkb_state_unref");
+    g_update_mask = xsym("xkb_state_update_mask");
+    g_get_one_sym = xsym("xkb_state_key_get_one_sym");
+    g_get_utf8 = xsym("xkb_state_key_get_utf8");
+    g_mod_active = xsym("xkb_state_mod_index_is_active");
+    g_mod_index = xsym("xkb_keymap_mod_get_index");
+    return g_context_new != 0;
+}
+fn xkb_context_new(flags: i32) -> u64 {
+    if !ensure_xkb() { return 0; }
+    return libffi::call1(g_context_new, false, flags as u64);
+}
+fn xkb_context_unref(ctx: u64) { if g_context_unref != 0 { let _ = libffi::call1(g_context_unref, true, ctx); } }
+fn xkb_keymap_new_from_string(ctx: u64, str: u64, format: i32, flags: i32) -> u64 {
+    if g_keymap_new == 0 { return 0; }
+    return libffi::call4(g_keymap_new, false, ctx, str, format as u64, flags as u64);
+}
+fn xkb_keymap_unref(map: u64) { if g_keymap_unref != 0 { let _ = libffi::call1(g_keymap_unref, true, map); } }
+fn xkb_state_new(map: u64) -> u64 {
+    if g_state_new == 0 { return 0; }
+    return libffi::call1(g_state_new, false, map);
+}
+fn xkb_state_unref(state: u64) { if g_state_unref != 0 { let _ = libffi::call1(g_state_unref, true, state); } }
+fn xkb_state_update_mask(state: u64, dep: u32, lat: u32, locked: u32,
+                         dep_layout: u32, lat_layout: u32, locked_layout: u32) -> i32 {
+    if g_update_mask == 0 { return 0; }
+    return libffi::call7(g_update_mask, false, state, dep as u64, lat as u64, locked as u64,
+                         dep_layout as u64, lat_layout as u64, locked_layout as u64) as i32;
+}
+fn xkb_state_key_get_one_sym(state: u64, key: u32) -> u32 {
+    if g_get_one_sym == 0 { return 0; }
+    return libffi::call2(g_get_one_sym, false, state, key as u64) as u32;
+}
+fn xkb_state_key_get_utf8(state: u64, key: u32, out: u8[:], size: i32) -> i32 {
+    if g_get_utf8 == 0 || size <= 0 { return 0; }
+    let tmp = calloc(1, (size + 1) as u64);
+    if tmp == 0 { return 0; }
+    let r = libffi::call4(g_get_utf8, false, state, key as u64, tmp, size as u64) as i32;
+    if r > 0 && size > 0 {
+        var i: i32 = 0;
+        while i < r && i < size && i < out.len { out[i] = sys::rd_u8(tmp, i as i64); i += 1; }
+    }
+    free(tmp);
+    return r;
+}
+
+fn xkb_state_mod_index_is_active(state: u64, idx: u32, kind: i32) -> i32 {
+    if g_mod_active == 0 { return 0; }
+    return libffi::call3(g_mod_active, false, state, idx as u64, kind as u64) as i32;
+}
+fn xkb_keymap_mod_get_index(map: u64, name: const u8[:]) -> u32 {
+    if g_mod_index == 0 { return XKB_MOD_INVALID; }
+    let c = sys::cstr_alloc(name);
+    let r = libffi::call2(g_mod_index, false, map, c) as u32;
+    free(c);
+    return r;
+}
+
 
 extern "libc.so.6" {
     fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64;
@@ -48,6 +132,7 @@ fn init() -> i32 {
 }
 
 fn set_keymap_fd(fd: i32, size: u32) -> i32 {
+    if g_ctx == 0 { let _ = init(); }
     if g_ctx == 0 || fd < 0 || size == 0 || size > 16 * 1024 * 1024 {
         if fd >= 0 { close(fd); }
         return -1;
@@ -64,10 +149,10 @@ fn set_keymap_fd(fd: i32, size: u32) -> i32 {
     if g_map != 0 { xkb_keymap_unref(g_map); }
     g_map = keymap;
     g_state = state;
-    g_mod_shift = xkb_keymap_mod_get_index(g_map, "Shift\0"[0]);
-    g_mod_ctrl = xkb_keymap_mod_get_index(g_map, "Control\0"[0]);
-    g_mod_alt = xkb_keymap_mod_get_index(g_map, "Alt\0"[0]);
-    g_mod_super = xkb_keymap_mod_get_index(g_map, "Super\0"[0]);
+    g_mod_shift = xkb_keymap_mod_get_index(g_map, "Shift");
+    g_mod_ctrl = xkb_keymap_mod_get_index(g_map, "Control");
+    g_mod_alt = xkb_keymap_mod_get_index(g_map, "Alt");
+    g_mod_super = xkb_keymap_mod_get_index(g_map, "Super");
     return 0;
 }
 
@@ -96,7 +181,7 @@ fn translate_key(keycode: u32, pressed: bool, out_keysym: u32&, out_mods: i32&,
     out_mods = current_mods();
     out_utf8_len = 0;
     if utf8_buf.len > 0 {
-        let n = xkb_state_key_get_utf8(g_state, kc, utf8_buf[0], utf8_buf.len as u64);
+        let n = xkb_state_key_get_utf8(g_state, kc, utf8_buf, utf8_buf.len as i32);
         if n > 0 && n < utf8_buf.len { out_utf8_len = n; }
     }
     return true;

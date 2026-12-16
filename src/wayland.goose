@@ -8,6 +8,7 @@ import src.sys;
 import src.posix;
 import src.xkb;
 import src.wlproto;
+import src.libffi;
 
 extern "wayland-client" {
     fn wl_display_connect(name: u64) -> u64;
@@ -28,12 +29,6 @@ extern "wayland-client" {
                                       flags: u32, args: u64) -> u64 = "wl_proxy_marshal_array_flags";
 }
 
-extern "wayland-cursor" {
-    fn wl_cursor_theme_load(name: u64, size: i32, shm: u64) -> u64;
-    fn wl_cursor_theme_get_cursor(theme: u64, name: u64) -> u64;
-    fn wl_cursor_theme_destroy(theme: u64);
-    fn wl_cursor_image_get_buffer(img: u64) -> u64;
-}
 
 extern "libc.so.6" {
     fn malloc(n: u64) -> u64;
@@ -53,6 +48,8 @@ extern "libc.so.6" {
     fn munmap(addr: u64, len: u64) -> i32;
     fn getenv(name: u64) -> u64;
     fn __errno_location() -> u64;
+    fn dlopen(file: u64, flags: i32) -> u64;
+    fn dlsym(h: u64, sym: u64) -> u64;
 }
 
 // ---- constants ----
@@ -845,7 +842,6 @@ fn init(title: const u8[:], app_id: const u8[:], init_w: i32, init_h: i32) -> i3
     if st == 0 { return -1; }
     if init_w > 0 && init_w <= MAX_DIM { sys::wr_i32(st, S_WIDTH, init_w); }
     if init_h > 0 && init_h <= MAX_DIM { sys::wr_i32(st, S_HEIGHT, init_h); }
-    if xkb::init() != 0 { return -1; }
     let d = wl_display_connect(0);
     if d == 0 { return -1; }
     sys::wr_u64(st, S_DISPLAY, d);
@@ -1110,6 +1106,47 @@ fn handle_timer_repeat() {
     if xkb::translate_key(key, true, sym, mods, ub[..], ulen) {
         ev_push_key(st, sym, mods, ub[..], ulen);
     }
+}
+
+// ---- lazy wayland-cursor FFI ----
+var g_wch: u64 = 0;
+var g_cur_load: u64 = 0;
+var g_cur_get: u64 = 0;
+var g_cur_destroy: u64 = 0;
+var g_cur_image_buf: u64 = 0;
+
+fn wc_sym(name: const u8[:]) -> u64 {
+    let c = sys::cstr_alloc(name);
+    let p = dlsym(g_wch, c);
+    free(c);
+    return p;
+}
+fn ensure_wcur() -> bool {
+    if g_wch != 0 { return g_cur_load != 0; }
+    let c = sys::cstr_alloc("libwayland-cursor.so.0");
+    g_wch = dlopen(c, 2);
+    free(c);
+    if g_wch == 0 { return false; }
+    g_cur_load = wc_sym("wl_cursor_theme_load");
+    g_cur_get = wc_sym("wl_cursor_theme_get_cursor");
+    g_cur_destroy = wc_sym("wl_cursor_theme_destroy");
+    g_cur_image_buf = wc_sym("wl_cursor_image_get_buffer");
+    return g_cur_load != 0;
+}
+fn wl_cursor_theme_load(name: u64, size: i32, shm: u64) -> u64 {
+    if !ensure_wcur() { return 0; }
+    return libffi::call3(g_cur_load, false, name, size as u64, shm);
+}
+fn wl_cursor_theme_get_cursor(theme: u64, name: u64) -> u64 {
+    if g_cur_get == 0 { return 0; }
+    return libffi::call2(g_cur_get, false, theme, name);
+}
+fn wl_cursor_theme_destroy(theme: u64) {
+    if g_cur_destroy != 0 { let _ = libffi::call1(g_cur_destroy, true, theme); }
+}
+fn wl_cursor_image_get_buffer(img: u64) -> u64 {
+    if g_cur_image_buf == 0 { return 0; }
+    return libffi::call1(g_cur_image_buf, false, img);
 }
 
 // ---- cursor ----

@@ -7,18 +7,8 @@ import src.sys;
 import src.posix;
 import src.fc;
 import src.hb;
+import src.ft;
 
-extern "freetype" {
-    fn FT_Init_FreeType(lib: u64&) -> i32;
-    fn FT_Done_FreeType(lib: u64) -> i32;
-    fn FT_New_Face(lib: u64, path: u64, index: i64, face: u64&) -> i32;
-    fn FT_Done_Face(face: u64) -> i32;
-    fn FT_Set_Char_Size(face: u64, cw: i64, ch: i64, hres: u32, vres: u32) -> i32;
-    fn FT_Select_Size(face: u64, idx: i32) -> i32;
-    fn FT_Get_Char_Index(face: u64, cp: u64) -> u32;
-    fn FT_Load_Glyph(face: u64, gid: u32, flags: i32) -> i32;
-    fn FT_Load_Char(face: u64, ch: u64, flags: i32) -> i32;
-}
 
 extern "libc.so.6" {
     fn malloc(n: u64) -> u64;
@@ -27,6 +17,9 @@ extern "libc.so.6" {
     fn memcpy_c(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
     fn memset_c(dst: u64, c: i32, n: u64) -> u64 = "memset";
     fn madvise(addr: u64, len: u64, advice: i32) -> i32;
+    fn open(path: u64, flags: i32) -> i32;
+    fn pread(fd: i32, buf: u8 &, count: u64, off: i64) -> i64;
+    fn close(fd: i32) -> i32;
 }
 
 let CACHE_CAP: i32 = 4096;
@@ -68,6 +61,7 @@ var g_fc_init: bool = false;
 var g_mono: bool = true;
 var g_lig: u64 = 0;
 var g_lig_bmp: u64 = 0;
+var g_fast_mono: bool = false;
 
 fn is_wide(cp: u32) -> bool {
     if cp < 0x1100 { return false; }
@@ -112,6 +106,90 @@ fn is_wide(cp: u32) -> bool {
     return false;
 }
 
+fn be16(buf: const u8[:], off: i64) -> i32 {
+    return ((buf[off] as i32) << 8) | (buf[off + 1] as i32);
+}
+fn be16s(buf: const u8[:], off: i64) -> i32 {
+    let v = be16(buf, off);
+    return if v >= 32768 { v - 65536 } else { v };
+}
+fn be32(buf: const u8[:], off: i64) -> i64 {
+    return ((buf[off] as i64) << 24) | ((buf[off + 1] as i64) << 16) |
+           ((buf[off + 2] as i64) << 8) | (buf[off + 3] as i64);
+}
+fn tag_is(buf: const u8[:], off: i64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    return buf[off] == a && buf[off + 1] == b && buf[off + 2] == c && buf[off + 3] == d;
+}
+
+// Read only the SFNT directory and the head/hhea/hmtx tables. This computes
+// the same 26.6 cell metrics FreeType reports for the monospace primary font,
+// without loading libfreetype or its dependency graph during startup.
+fn direct_metrics_ttf(path: const u8[:], size_pt: i32, dpi: i32, line_space: i32,
+                      out_w: i32&, out_h: i32&, out_bl: i32&) -> bool {
+    var cbuf: u8[>..] = [];
+    var i: i64 = 0;
+    while i < path.len { cbuf.push(path[i]); i += 1; }
+    cbuf.push(0);
+    let pc = sys::slice_to_cstr(cbuf[..]);
+    if pc == 0 { return false; }
+    let fd = open(pc, 0);
+    free(pc);
+    if fd < 0 { return false; }
+    var dir: u8[512] = [0; 512];
+    let nh = pread(fd, dir[0], 12, 0);
+    if nh != 12 { close(fd); return false; }
+    let nt = be16(dir[..], 4);
+    if nt <= 0 || nt > 24 { close(fd); return false; }
+    let dlen = 12 + nt * 16;
+    if pread(fd, dir[0], dlen as u64, 0) != dlen { close(fd); return false; }
+    var head_off: i64 = -1;
+    var hhea_off: i64 = -1;
+    var hmtx_off: i64 = -1;
+    var k: i32 = 0;
+    while k < nt {
+        let ro = 12 + (k as i64) * 16;
+        let off = be32(dir[..], ro + 8);
+        if tag_is(dir[..], ro, 'h', 'e', 'a', 'd') { head_off = off; }
+        else if tag_is(dir[..], ro, 'h', 'h', 'e', 'a') { hhea_off = off; }
+        else if tag_is(dir[..], ro, 'h', 'm', 't', 'x') { hmtx_off = off; }
+        k += 1;
+    }
+    if head_off < 0 || hhea_off < 0 || hmtx_off < 0 { close(fd); return false; }
+    var hd: u8[54] = [0; 54];
+    var hh: u8[36] = [0; 36];
+    var mt: u8[4] = [0; 4];
+    if pread(fd, hd[0], 54, head_off) != 54 || pread(fd, hh[0], 36, hhea_off) != 36 ||
+       pread(fd, mt[0], 4, hmtx_off) != 4 {
+        close(fd);
+        return false;
+    }
+    close(fd);
+    let upem = be16(hd[..], 18) as i64;
+    if upem <= 0 { return false; }
+    let asc_u = be16s(hh[..], 4) as i64;
+    let desc_u = -(be16s(hh[..], 6) as i64);
+    let gap_u = be16s(hh[..], 8) as i64;
+    let adv_u = be16(mt[..], 0) as i64;
+    if adv_u <= 0 || asc_u <= 0 { return false; }
+    let scaled = ((size_pt as i64) * 64 * (dpi as i64)) / 72;
+    let den = upem * 64;
+    let asc = ((asc_u * scaled + den - 1) / den) as i32;
+    let desc = ((desc_u * scaled + den - 1) / den) as i32;
+    let gap = if gap_u > 0 { ((gap_u * scaled + den - 1) / den) as i32 } else { 0 };
+    let adv = (((adv_u * scaled + upem * 32) / den)) as i32;
+    if adv <= 0 { return false; }
+    var h = asc + desc + gap;
+    if h < asc + desc { h = asc + desc; }
+    let cw = adv;
+    let ch = h + line_space;
+    let extra = ch - (asc + desc);
+    let top_pad = if extra > 0 { extra / 2 } else { 0 };
+    out_w = cw;
+    out_h = ch;
+    out_bl = asc + top_pad;
+    return true;
+}
+
 fn apply_size(face: u64, size_pt: i32, dpi: i32, target_h: i32) {
     if face == 0 { return; }
     let flags = sys::rd_i32(face, 16);
@@ -127,9 +205,9 @@ fn apply_size(face: u64, size_pt: i32, dpi: i32, target_h: i32) {
             if diff < best_diff { best_diff = diff; best = i; }
             i += 1;
         }
-        let _ = FT_Select_Size(face, best);
+        let _ = ft::FT_Select_Size(face, best);
     } else {
-        let _ = FT_Set_Char_Size(face, 0, (size_pt as i64) * 64, dpi as u32, dpi as u32);
+        let _ = ft::FT_Set_Char_Size(face, 0, (size_pt as i64) * 64, dpi as u32, dpi as u32);
     }
 }
 
@@ -146,7 +224,7 @@ fn try_path(path: const u8[:], size_pt: i32, dpi: i32, target_h: i32) -> u64 {
     let p = sys::slice_to_cstr(cbuf[..]);
     if p == 0 { return 0; }
     var face: u64 = 0;
-    let r = FT_New_Face(g_ft, p, 0, face);
+    let r = ft::FT_New_Face(g_ft, p, 0, face);
     free(p);
     if r != 0 || face == 0 { return 0; }
     apply_size(face, size_pt, dpi, target_h);
@@ -203,7 +281,7 @@ fn load_face(family: u64, weight: i32, slant: i32, size_pt: i32, dpi: i32, targe
     fc::pattern_destroy(matched);
     if file == 0 { return 0; }
     var face: u64 = 0;
-    let r = FT_New_Face(g_ft, file, 0, face);
+    let r = ft::FT_New_Face(g_ft, file, 0, face);
     fc::str_free(file);
     if r != 0 || face == 0 { return 0; }
     apply_size(face, size_pt, dpi, target_h);
@@ -212,7 +290,7 @@ fn load_face(family: u64, weight: i32, slant: i32, size_pt: i32, dpi: i32, targe
 
 fn compute_metrics(face: u64, line_space: i32, out_w: i32&, out_h: i32&, out_bl: i32&) {
     if face == 0 { return; }
-    let _ = FT_Load_Char(face, 'M', 0);
+    let _ = ft::FT_Load_Char(face, 'M', 0);
     let slot = sys::rd_u64(face, 152);
     if slot == 0 { return; }
     let lin = sys::rd_i64(slot, 112);
@@ -238,6 +316,24 @@ fn update_metrics() {
     if g_face_ui != 0 {
         compute_metrics(g_face_ui, 0, g_ui_cell_w, g_ui_cell_h, g_ui_baseline);
     }
+}
+
+fn ensure_ft() -> bool {
+    if g_ft != 0 { return true; }
+    var t: u64 = 0;
+    if ft::FT_Init_FreeType(t) != 0 || t == 0 { return false; }
+    g_ft = t;
+    return true;
+}
+fn ensure_face() -> bool {
+    if g_face != 0 { return true; }
+    if !g_fast_mono || !g_mono { return false; }
+    if !ensure_ft() { return false; }
+    let f = load_direct_mono(80, 0, g_size_pt, g_dpi, g_cell_h);
+    if f == 0 { return false; }
+    g_face = f;
+    update_metrics();
+    return true;
 }
 
 fn hexval(c: u8) -> u64 {
@@ -281,9 +377,6 @@ fn drop_fontconfig_cache() {
 }
 
 fn init(family: const u8[:], size_pt: i32, dpi: i32, line_spacing_px: i32) -> i32 {
-    var ft: u64 = 0;
-    if FT_Init_FreeType(ft) != 0 { return -1; }
-    g_ft = ft;
     if g_cache == 0 { g_cache = calloc(CACHE_CAP as u64, ENTRY_SIZE as u64); }
     if g_ascii == 0 { g_ascii = calloc(128 * 4, 8); }
     if g_fb == 0 { g_fb = calloc(MAX_FALLBACK as u64, 8); }
@@ -314,6 +407,16 @@ fn init(family: const u8[:], size_pt: i32, dpi: i32, line_spacing_px: i32) -> i3
         let isjb = family.len == 14 && family[0] == 'J' && family[1] == 'e' && family[2] == 't' && family[3] == 'B' && family[4] == 'r' && family[5] == 'a' && family[6] == 'i' && family[7] == 'n' && family[8] == 's' && family[9] == ' ' && family[10] == 'M' && family[11] == 'o' && family[12] == 'n' && family[13] == 'o';
         g_mono = ism || isjb;
     }
+    g_fast_mono = false;
+    if g_mono && direct_metrics_ttf("/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+                                    g_size_pt, g_dpi, g_line_space,
+                                    g_cell_w, g_cell_h, g_baseline) {
+        g_fast_mono = true;
+        g_face = 0;
+        g_gen += 1;
+        return 0;
+    }
+    if !ensure_ft() { return -1; }
     if g_mono { g_face = load_direct_mono(80, 0, g_size_pt, g_dpi, g_cell_h); }
     if g_face == 0 {
         g_face = load_face(g_family, 80, 0, g_size_pt, g_dpi, g_cell_h);
@@ -331,8 +434,18 @@ fn init(family: const u8[:], size_pt: i32, dpi: i32, line_spacing_px: i32) -> i3
 }
 
 fn resize(size_pt: i32, dpi: i32) -> i32 {
-    if g_face == 0 { return -1; }
     if size_pt < 6 || size_pt > 72 || dpi < 72 || dpi > 384 { return -1; }
+    if g_face == 0 && g_fast_mono {
+        g_size_pt = size_pt;
+        g_dpi = dpi;
+        if !direct_metrics_ttf("/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+                               g_size_pt, g_dpi, g_line_space,
+                               g_cell_w, g_cell_h, g_baseline) { return -1; }
+        if g_face_ui != 0 { compute_metrics(g_face_ui, 0, g_ui_cell_w, g_ui_cell_h, g_ui_baseline); }
+        g_gen += 1;
+        return 0;
+    }
+    if g_face == 0 { return -1; }
     let dpi_changed = g_dpi != dpi;
     g_size_pt = size_pt;
     g_dpi = dpi;
@@ -383,19 +496,19 @@ fn try_fallback_name(name: const u8[:], cp: u32) -> u64 {
     let f = load_face(np, 80, 0, g_size_pt, g_dpi, g_cell_h);
     free(np);
     if f == 0 { return 0; }
-    if FT_Get_Char_Index(f, cp) != 0 {
+    if ft::FT_Get_Char_Index(f, cp) != 0 {
         sys::wr_u64(g_fb, (g_fb_count as i64) * 8, f);
         g_fb_count += 1;
         return f;
     }
-    let _ = FT_Done_Face(f);
+    let _ = ft::FT_Done_Face(f);
     return 0;
 }
 fn find_fallback(cp: u32) -> u64 {
     var i: i32 = 0;
     while i < g_fb_count {
         let f = sys::rd_u64(g_fb, (i as i64) * 8);
-        if f != 0 && FT_Get_Char_Index(f, cp) != 0 { return f; }
+        if f != 0 && ft::FT_Get_Char_Index(f, cp) != 0 { return f; }
         i += 1;
     }
     if g_fb_count >= MAX_FALLBACK { return 0; }
@@ -541,6 +654,7 @@ fn clamp_glyph(g: u64, cp: u32, primary: bool, cw: i32, ch: i32, bl: i32) {
 
 fn ensure_ui() {
     if g_face_ui != 0 { return; }
+    if !ensure_face() { return; }
     if g_mono { g_face_ui = load_direct_mono(80, 0, 10, g_dpi, g_ui_cell_h); }
     if g_face_ui == 0 { g_face_ui = load_face(g_family, 80, 0, 10, g_dpi, g_ui_cell_h); }
     if g_face_ui == 0 {
@@ -552,16 +666,19 @@ fn ensure_ui() {
 }
 fn ensure_bold() {
     if g_face_bold != 0 { return; }
+    if !ensure_face() { return; }
     if g_mono { g_face_bold = load_direct_mono(200, 0, g_size_pt, g_dpi, g_cell_h); }
     if g_face_bold == 0 { g_face_bold = load_face(g_family, 200, 0, g_size_pt, g_dpi, g_cell_h); }
 }
 fn ensure_ital() {
     if g_face_ital != 0 { return; }
+    if !ensure_face() { return; }
     if g_mono { g_face_ital = load_direct_mono(80, 100, g_size_pt, g_dpi, g_cell_h); }
     if g_face_ital == 0 { g_face_ital = load_face(g_family, 80, 100, g_size_pt, g_dpi, g_cell_h); }
 }
 fn ensure_emoji() {
     if g_face_emoji != 0 { return; }
+    if !ensure_face() { return; }
     let emoji = sys::cstr_alloc("emoji");
     g_face_emoji = load_face(emoji, 80, 0, g_size_pt, g_dpi, g_cell_h);
     free(emoji);
@@ -569,6 +686,7 @@ fn ensure_emoji() {
 
 fn get_glyph(cp: u32, style_flags: u8) -> u64 {
     if g_cache == 0 { return 0; }
+    if !ensure_face() { return 0; }
     let style = style_flags & 0x83;
     let is_ui = (style & 0x80) != 0;
     let text_style = style & 0x03;
@@ -623,14 +741,14 @@ fn get_glyph(cp: u32, style_flags: u8) -> u64 {
     let prefer_emoji = cp >= 0x1F000 && cp <= 0x1FAFF;
     if prefer_emoji { ensure_emoji(); }
     if prefer_emoji && g_face_emoji != 0 {
-        let eg = FT_Get_Char_Index(g_face_emoji, cp);
+        let eg = ft::FT_Get_Char_Index(g_face_emoji, cp);
         if eg != 0 { face = g_face_emoji; gid = eg; flags = FT_LOAD_RENDER | FT_LOAD_COLOR; }
     }
-    if gid == 0 { gid = FT_Get_Char_Index(face, cp); }
+    if gid == 0 { gid = ft::FT_Get_Char_Index(face, cp); }
     if gid == 0 {
         let fb = find_fallback(cp);
         if fb != 0 {
-            let fg = FT_Get_Char_Index(fb, cp);
+            let fg = ft::FT_Get_Char_Index(fb, cp);
             if fg != 0 {
                 face = fb;
                 gid = fg;
@@ -639,12 +757,12 @@ fn get_glyph(cp: u32, style_flags: u8) -> u64 {
         }
     }
     if gid == 0 && g_face_emoji != 0 {
-        let eg = FT_Get_Char_Index(g_face_emoji, cp);
+        let eg = ft::FT_Get_Char_Index(g_face_emoji, cp);
         if eg != 0 { face = g_face_emoji; gid = eg; flags = FT_LOAD_RENDER | FT_LOAD_COLOR; }
     }
     if face == g_face_emoji { apply_size(g_face_emoji, target_pt, g_dpi, target_ch); }
     if (sys::rd_i32(face, 16) & FT_FACE_FLAG_COLOR) != 0 { flags = FT_LOAD_RENDER | FT_LOAD_COLOR; }
-    if FT_Load_Glyph(face, gid, flags) != 0 { return g; }
+    if ft::FT_Load_Glyph(face, gid, flags) != 0 { return g; }
     let slot = sys::rd_u64(face, 152);
     if slot == 0 { return g; }
     let bm = slot + 152;
@@ -685,8 +803,8 @@ fn get_glyph(cp: u32, style_flags: u8) -> u64 {
 
 fn shape_ligature(cps: const u32[:], style_flags: u8) -> u64 {
     if cps.len < 2 || cps.len > 4 || g_lig == 0 { return 0; }
+    if !ensure_face() { return 0; }
     if g_hb == 0 {
-        if g_face == 0 { return 0; }
         g_hb = hb::ft_font_create_referenced(g_face);
         if g_hb == 0 { return 0; }
     }
@@ -718,7 +836,7 @@ fn shape_ligature(cps: const u32[:], style_flags: u8) -> u64 {
     if count < cps.len as u32 && count > 0 && infos != 0 {
         let gid = sys::rd_u32(infos, 0);
         hb::buffer_destroy(buf);
-        if FT_Load_Glyph(face, gid, FT_LOAD_RENDER) == 0 {
+        if ft::FT_Load_Glyph(face, gid, FT_LOAD_RENDER) == 0 {
             let slot = sys::rd_u64(face, 152);
             if slot == 0 { return 0; }
             let bm = slot + 152;
@@ -762,16 +880,16 @@ fn close() {
     var i: i32 = 0;
     while i < g_fb_count {
         let f = sys::rd_u64(g_fb, (i as i64) * 8);
-        if f != 0 { let _ = FT_Done_Face(f); }
+        if f != 0 { let _ = ft::FT_Done_Face(f); }
         i += 1;
     }
     g_fb_count = 0;
     if g_hb != 0 { hb::font_destroy(g_hb); g_hb = 0; }
-    if g_face_ui != 0 { let _ = FT_Done_Face(g_face_ui); g_face_ui = 0; }
-    if g_face_emoji != 0 { let _ = FT_Done_Face(g_face_emoji); g_face_emoji = 0; }
-    if g_face_ital != 0 { let _ = FT_Done_Face(g_face_ital); g_face_ital = 0; }
-    if g_face_bold != 0 { let _ = FT_Done_Face(g_face_bold); g_face_bold = 0; }
-    if g_face != 0 { let _ = FT_Done_Face(g_face); g_face = 0; }
-    if g_ft != 0 { let _ = FT_Done_FreeType(g_ft); g_ft = 0; }
+    if g_face_ui != 0 { let _ = ft::FT_Done_Face(g_face_ui); g_face_ui = 0; }
+    if g_face_emoji != 0 { let _ = ft::FT_Done_Face(g_face_emoji); g_face_emoji = 0; }
+    if g_face_ital != 0 { let _ = ft::FT_Done_Face(g_face_ital); g_face_ital = 0; }
+    if g_face_bold != 0 { let _ = ft::FT_Done_Face(g_face_bold); g_face_bold = 0; }
+    if g_face != 0 { let _ = ft::FT_Done_Face(g_face); g_face = 0; }
+    if g_ft != 0 { let _ = ft::FT_Done_FreeType(g_ft); g_ft = 0; }
     if g_fc_init { fc::fini(); g_fc_init = false; }
 }

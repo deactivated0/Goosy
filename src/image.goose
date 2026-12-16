@@ -71,6 +71,8 @@ fn reset_chunk() {
     g_chunk_col = 0;
     g_chunk_row = 0;
 }
+inline fn has_any() -> bool { return g_count > 0; }
+
 fn scroll(evicted: i32) {
     if evicted <= 0 || g_count == 0 { return; }
     var w: i32 = 0;

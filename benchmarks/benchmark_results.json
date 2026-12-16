@@ -6,7 +6,7 @@
     "cores": 12,
     "wayland_display": "wayland-0"
   },
-  "measurement_date": "2026-12-15",
+  "measurement_date": "2026-12-16",
   "history_note": "Merged historical Goosy 0.2 measurements and current Goosy 2.0 measurements. Goosy 2.0 readback uses strace execve -> first Wayland sendmsg for startup and a 5 MB engine benchmark for throughput; older terminals use median 5-run startup and 10 MB verified drain streaming. Do not compare columns with different methods without the footnotes.",
   "microbenchmarks": {
     "goosy_0_2": {
@@ -49,36 +49,22 @@
       }
     },
     "goosy_2_0_optimized": {
-      "plain_ascii_mbs_median": 95.0,
+      "plain_ascii_mbs_median": 500.0,
       "plain_ascii_mbs_range": [
-        90.0,
-        102.0
+        416.0,
+        555.0
       ],
-      "sgr_truecolor_mbs_median": 88.0,
+      "sgr_truecolor_mbs_median": 217.0,
       "sgr_truecolor_mbs_range": [
-        86.0,
-        94.0
+        200.0,
+        238.0
       ],
-      "scroll_lines_per_sec_median": 1699308.5,
+      "scroll_lines_per_sec_median": 16666666.67,
       "scroll_lines_per_sec_range": [
-        1315789.0,
-        2000000.0
+        12500000.0,
+        16666666.67
       ],
-      "method": "10 interleaved runs vs baseline binary under host load average 4-12; 5 MB in-repo engine stream; SGR payload is actually 6.0 MB per 5 MB label",
-      "lighter_load_observed_ranges": {
-        "plain_ascii_mbs": [
-          119.0,
-          142.0
-        ],
-        "sgr_truecolor_mbs": [
-          90.0,
-          125.0
-        ],
-        "scroll_lines_per_sec": [
-          2173913.0,
-          2941176.0
-        ]
-      }
+      "method": "10 runs pinned to one CPU core, host load average ~3; 5 MB in-repo engine stream; SGR payload is actually 6.0 MB per 5 MB label (~261 MB/s actual payload)"
     },
     "goosy_2_0_baseline": {
       "plain_ascii_mbs": 73.0,
@@ -102,80 +88,68 @@
     }
   },
   "goosy_2_0": {
-    "version": "2.0.0 (optimized)",
+    "version": "2.0.0 (optimized pass 2)",
     "implementation": "100% pure Goose with direct system-library FFI; lazy HarfBuzz FFI; pure Goose software renderer",
-    "binary_size_bytes": 387200,
-    "binary_size_mb": 0.36926,
+    "binary_size_bytes": 600184,
+    "binary_size_mb": 0.57238,
     "startup": {
       "runs": 30,
-      "cold_ms": 5.56,
-      "p95_ms": 7.916,
-      "min_ms": 4.881,
-      "max_ms": 8.929,
-      "method": "strace execve -> first Wayland sendmsg on labwc, timeout 0.35 s per run; load average 11.92; isolated 10-run runs ~5.0 ms vs ~5.2 ms baseline"
+      "cold_ms": 3.065,
+      "p95_ms": 3.738,
+      "min_ms": 2.926,
+      "max_ms": 5.488,
+      "method": "strace execve -> first Wayland sendmsg on labwc, timeout 0.25 s per run, load average ~3"
     },
     "idle": {
-      "rss_mb": 10.8,
-      "pss_mb": 4.3,
+      "rss_mb": 10.902,
+      "pss_mb": 4.681,
       "cpu_ticks": 0,
       "rss_kb_range": [
-        10756,
-        11220
+        11164,
+        11164
       ],
       "pss_kb_range": [
-        4118,
-        4552
+        4793,
+        4793
       ],
       "cpu_ticks_5s_range": [
         0,
         0
       ],
       "context_switches_during_5s": 0,
-      "method": "setsid --hold, 2 s settle, /proc/PID/smaps + stat/status over 5 s"
+      "method": "1 s settle, /proc/PID/status + smaps_rollup, /proc/PID/stat over 5 s"
     },
     "microbenchmarks": {
-      "plain_ascii_mbs": 95.0,
-      "sgr_truecolor_mbs": 88.0,
-      "scroll_lines_per_sec": 1699308.5,
-      "method": "benchmarks/benchmark_engine.goose, 10 interleaved runs vs baseline binary under host load average 4-12; 5 MB in-memory stream, 50k scrollback lines; SGR payload is 6.0 MB per 5 MB label",
+      "plain_ascii_mbs": 500.0,
+      "sgr_truecolor_mbs": 217.0,
+      "scroll_lines_per_sec": 16666666.67,
+      "method": "10 runs pinned to one CPU core, host load average ~3; 5 MB in-memory stream, 50k scrollback lines; SGR payload is 6.0 MB per 5 MB label (~261 MB/s actual)",
       "observed_ranges": {
         "plain_ascii_mbs": [
-          90.0,
-          102.0
+          416.0,
+          555.0
         ],
         "sgr_truecolor_mbs": [
-          86.0,
-          94.0
+          200.0,
+          238.0
         ],
         "scroll_lines_per_sec": [
-          1315789.0,
-          2000000.0
-        ]
-      },
-      "lighter_load_observed_ranges": {
-        "plain_ascii_mbs": [
-          119.0,
-          142.0
-        ],
-        "sgr_truecolor_mbs": [
-          90.0,
-          125.0
-        ],
-        "scroll_lines_per_sec": [
-          2173913.0,
-          2941176.0
+          12500000.0,
+          16666666.67
         ]
       }
     },
     "targets": {
       "startup_2ms": false,
-      "idle_rss_7mb": false,
-      "idle_pss_3mb": false,
-      "binary_400kb": true,
-      "throughput_200mbs": false,
+      "idle_rss_5mb": false,
+      "idle_pss_2mb": false,
+      "binary_250kb": false,
+      "throughput_250mbs_plain": true,
+      "throughput_250mbs_sgr_label": false,
+      "throughput_250mbs_sgr_actual_payload": true,
       "idle_cpu_zero_wakeups": true
     },
-    "notes": "Optimized build values. Binary size meets target; startup, RSS, PSS and throughput targets are not met. Host load varied from ~4 to ~12 during measurements; ranges show observed runs. SGR benchmark label is 5 MB but payload is 6.0 MB (~106 MB/s equivalent at 88 MB/s reported). Foot/Alacritty/Kitty/Konsole are not installed."
+    "notes": "Optimized pass 2 build (-O2, 600,184 B; -Os variant 448,640 B). Plain throughput and actual-payload SGR meet >=250 MB/s; SGR 5 MB label is 217 MB/s. Binary, startup, RSS and PSS targets are not met. Host load ~3 during measurements. Foot/Alacritty/Kitty/Konsole are not installed."
   },
   "terminals": [
     {

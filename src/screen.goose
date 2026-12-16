@@ -46,22 +46,78 @@ struct Cell {
     link_id: u32 = 0,
 }
 
+// Compact 20-byte internal cell. Public Cell remains 29 bytes for API clarity.
+struct PCell {
+    w0: u32 = 0x00200020,
+    w1: u32 = 0,
+    w2: u32 = 0,
+    w3: u32 = 0,
+    w4: u32 = 0,
+}
+
+inline fn pc_cp(c: PCell) -> u32 { return c.w0 & 0x1FFFFF; }
+inline fn pc_width(c: PCell) -> u8 { return ((c.w0 >> 21) & 3) as! u8; }
+inline fn pc_flags(c: PCell) -> u8 { return ((c.w0 >> 23) & 1) as! u8; }
+inline fn pc_attrs(c: PCell) -> u16 { return ((c.w0 >> 24) & 0xFF) as! u16; }
+inline fn pc_fg(c: PCell) -> u32 { return c.w1 & 0xFFFFFF; }
+inline fn pc_ul_style(c: PCell) -> u8 { return ((c.w1 >> 24) & 7) as! u8; }
+inline fn pc_bg(c: PCell) -> u32 { return c.w2 & 0xFFFFFF; }
+inline fn pc_combining(c: PCell) -> u32 { return c.w3 & 0x1FFFFF; }
+inline fn pc_ul_color(c: PCell) -> u32 { return c.w4 & 0xFFFFFF; }
+inline fn pc_link(c: PCell) -> u32 {
+    return ((c.w1 >> 27) & 0x1F) | (((c.w2 >> 24) & 0xFF) << 5) |
+           (((c.w3 >> 21) & 0x7FF) << 13) | (((c.w4 >> 24) & 0xFF) << 24);
+}
+
+inline fn pc_from_cell(c: Cell) -> PCell {
+    let link = c.link_id;
+    return PCell {
+        w0: (c.cp & 0x1FFFFF) | (((c.width as u32) & 3) << 21) |
+            (((c.flags as u32) & 1) << 23) | (((c.attrs as u32) & 0xFF) << 24),
+        w1: (c.fg & 0xFFFFFF) | (((c.ul_style as u32) & 7) << 24) | ((link & 0x1F) << 27),
+        w2: (c.bg & 0xFFFFFF) | (((link >> 5) & 0xFF) << 24),
+        w3: (c.combining & 0x1FFFFF) | (((link >> 13) & 0x7FF) << 21),
+        w4: (c.ul_color & 0xFFFFFF) | (((link >> 24) & 0xFF) << 24),
+    };
+}
+
+inline fn pc_unpack(c: PCell) -> Cell {
+    return Cell {
+        cp: pc_cp(c), combining: pc_combining(c), fg: pc_fg(c), bg: pc_bg(c),
+        attrs: pc_attrs(c), width: pc_width(c), flags: pc_flags(c),
+        ul_style: pc_ul_style(c), ul_color: pc_ul_color(c), link_id: pc_link(c),
+    };
+}
+
+inline fn blank_pcell_fb(fg: u32, bg: u32) -> PCell {
+    return PCell {
+        w0: 0x00200020,
+        w1: fg & 0xFFFFFF,
+        w2: bg & 0xFFFFFF,
+        w3: 0, w4: 0,
+    };
+}
+
+inline fn blank_pcell(s: Screen&) -> PCell {
+    return blank_pcell_fb(s.default_fg, s.default_bg);
+}
+
 extern "libc.so.6" {
     fn screen_memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
     fn screen_memmove(dst: u64, src: u64, n: u64) -> u64 = "memmove";
-    fn screen_memchr(s: const Cell &, ch: i32, n: u64) -> u64 = "memchr";
+    fn screen_memchr(s: const PCell &, ch: i32, n: u64) -> u64 = "memchr";
 }
 
-let CELL_BYTES: u64 = 29;
+let CELL_BYTES: u64 = 20;
 
-var g_fill_row: Cell[>..] = [];
+var g_fill_row: PCell[>..] = [];
 var g_fill_ptr: u64 = 0;
 var g_fill_fg: u32 = 0xFFFFFFFF;
 var g_fill_bg: u32 = 0xFFFFFFFF;
 
-inline fn cell_ptr_at(cells: Cell[:], idx: i64) -> u64 {
+inline fn cell_ptr_at(cells: PCell[:], idx: i64) -> u64 {
     if idx < 0 || idx >= cells.len { return 0; }
-    let b = (cells[idx].cp & 0xFF) as i32;
+    let b = (pc_cp(cells[idx]) & 0xFF) as i32;
     return screen_memchr(cells[idx], b, 1);
 }
 
@@ -171,9 +227,10 @@ root struct Screen {
     alt_sel: SavedSel = SavedSel { .. },
 
     // Independently stored resizable arrays owned by root struct
-    cells: Cell[>..] = [],
-    alt_cells: Cell[>..] = [],
     sb_cells: Cell[>..] = [],
+    cells: PCell[>..] = [],
+    ring_rows: i32 = 0,
+    saved_grid_offset: i32 = 0,
     live_line_ids: i64[>..] = [],
     alt_line_ids: i64[>..] = [],
     sb_line_ids: i64[>..] = [],
@@ -182,6 +239,7 @@ root struct Screen {
     prompt_rows: u8[>..] = [],
     sb_prompt_rows: u8[>..] = [],
     wrapped_rows: u8[>..] = [],
+    plain_rows: u8[>..] = [],
     sb_wrapped_rows: u8[>..] = [],
     hyperlinks: u8[>..] = [],
     hyperlink_offsets: i32[>..] = [],
@@ -215,114 +273,12 @@ fn blank_cell_fb(fg: u32, bg: u32) -> Cell {
     return Cell { cp: 0x20, combining: 0, fg: fg, bg: bg, attrs: 0, width: 1, flags: 0, ul_style: 0, ul_color: 0, link_id: 0 };
 }
 
-fn cells_scroll_up(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32) {
-    if cols <= 0 || count <= 0 || top < 0 || bottom < top || count > (bottom - top + 1) { return; }
-    let row_count = bottom - count + 1 - top;
-    if row_count <= 0 { return; }
-    var r: i32 = 0;
-    while r < row_count {
-        var c: i32 = 0;
-        while c < cols {
-            cells[((top + r) as i64) * cols + c] = cells[((top + count + r) as i64) * cols + c];
-            c += 1;
-        }
-        r += 1;
-    }
-}
 
-fn cells_scroll_down(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32) {
-    if cols <= 0 || count <= 0 || top < 0 || bottom < top || count > (bottom - top + 1) { return; }
-    let row_count = bottom - count + 1 - top;
-    if row_count <= 0 { return; }
-    var r: i32 = row_count - 1;
-    while r >= 0 {
-        var c: i32 = 0;
-        while c < cols {
-            cells[((top + count + r) as i64) * cols + c] = cells[((top + r) as i64) * cols + c];
-            c += 1;
-        }
-        r -= 1;
-    }
-}
 
-fn screen_scroll_up(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32,
-                    prompt_rows: u8[:], wrapped_rows: u8[:], dirty_rows: u8[:],
-                    fg: u32, bg: u32) {
-    if cols <= 0 || count <= 0 || top < 0 || bottom < top || count > (bottom - top + 1) { return; }
-    let row_count = bottom - count + 1 - top;
-    if row_count > 0 {
-        var r: i32 = 0;
-        while r < row_count {
-            var c: i32 = 0;
-            while c < cols {
-                cells[((top + r) as i64) * cols + c] = cells[((top + count + r) as i64) * cols + c];
-                c += 1;
-            }
-            if top + r < prompt_rows.len { prompt_rows[top + r] = prompt_rows[top + count + r]; }
-            if top + r < wrapped_rows.len { wrapped_rows[top + r] = wrapped_rows[top + count + r]; }
-            r += 1;
-        }
-    }
-    var d: i32 = top;
-    while d <= bottom && d < dirty_rows.len { dirty_rows[d] = 2; d += 1; }
-    let clear_top = bottom - count + 1;
-    if clear_top <= bottom {
-        let blank = blank_cell_fb(fg, bg);
-        var r: i32 = clear_top;
-        while r <= bottom {
-            var c: i32 = 0;
-            while c < cols { cells[(r as i64) * cols + c] = blank; c += 1; }
-            if r < prompt_rows.len { prompt_rows[r] = 0; }
-            if r < wrapped_rows.len { wrapped_rows[r] = 0; }
-            r += 1;
-        }
-    }
-}
 
-inline fn screen_push_scrollback(sb_cells: Cell[:], sb_cols: i32, dst_line: i32,
-                          cells: Cell[:], cols: i32, row: i32,
-                          sb_prompt: u8[:], sb_wrapped: u8[:],
-                          prompt_rows: const u8[:], wrapped_rows: const u8[:]) {
-    if sb_cols <= 0 || cols <= 0 { return; }
-    let dst_base = (dst_line as i64) * sb_cols;
-    let src_base = (row as i64) * cols;
-    if dst_base < 0 || dst_base + sb_cols > sb_cells.len { return; }
-    if src_base < 0 || src_base + cols > cells.len { return; }
-    let copy_cols = if cols < sb_cols { cols } else { sb_cols };
-    var c: i32 = 0;
-    if copy_cols >= 8 {
-        let sp = cell_ptr_at(cells, src_base);
-        let dp = cell_ptr_at(sb_cells, dst_base);
-        if sp != 0 && dp != 0 {
-            screen_memcpy(dp, sp, (copy_cols as u64) * CELL_BYTES);
-            c = copy_cols;
-        }
-    }
-    while c < copy_cols { sb_cells[dst_base + c] = cells[src_base + c]; c += 1; }
-    while c < sb_cols {
-        sb_cells[dst_base + c] = Cell { cp: 0x20, combining: 0, fg: 0, bg: 0, attrs: 0, width: 1, flags: 0, ul_style: 0, ul_color: 0, link_id: 0 };
-        c += 1;
-    }
-    if dst_line < sb_prompt.len { sb_prompt[dst_line] = if row < prompt_rows.len { prompt_rows[row] } else { 0 }; }
-    if dst_line < sb_wrapped.len { sb_wrapped[dst_line] = if row < wrapped_rows.len { wrapped_rows[row] } else { 0 }; }
-}
 
-fn cells_copy(dst: Cell[:], dst_offset: i64, src: Cell[:], src_offset: i64, count: i64) {
-    if count <= 0 || dst_offset < 0 || src_offset < 0 { return; }
-    if dst_offset + count > dst.len || src_offset + count > src.len { return; }
-    if count >= 8 {
-        let sp = cell_ptr_at(src, src_offset);
-        let dp = cell_ptr_at(dst, dst_offset);
-        if sp != 0 && dp != 0 {
-            screen_memcpy(dp, sp, (count as u64) * CELL_BYTES);
-            return;
-        }
-    }
-    var i: i64 = 0;
-    while i < count { dst[dst_offset + i] = src[src_offset + i]; i += 1; }
-}
 
-inline fn cells_fill(cells: Cell[:], start_idx: i64, count: i64, fg: u32, bg: u32) {
+inline fn cells_fill(cells: PCell[:], start_idx: i64, count: i64, fg: u32, bg: u32) {
     if count <= 0 || start_idx < 0 || start_idx + count > cells.len { return; }
     if count >= 8 {
         var tlen = count;
@@ -334,7 +290,7 @@ inline fn cells_fill(cells: Cell[:], start_idx: i64, count: i64, fg: u32, bg: u3
             g_fill_ptr = 0;
         }
         if g_fill_row.len < tlen {
-            let blank = blank_cell_fb(fg, bg);
+            let blank = blank_pcell_fb(fg, bg);
             while g_fill_row.len < tlen { g_fill_row.push(blank); }
             g_fill_ptr = cell_ptr_at(g_fill_row[..], 0);
         }
@@ -353,41 +309,11 @@ inline fn cells_fill(cells: Cell[:], start_idx: i64, count: i64, fg: u32, bg: u3
             if rem <= 0 { return; }
         }
     }
-    let blank = blank_cell_fb(fg, bg);
+    let blank = blank_pcell_fb(fg, bg);
     var i: i64 = 0;
     while i < count { cells[start_idx + i] = blank; i += 1; }
 }
 
-fn cells_normalize_grid(cells: Cell[:], cols: i32, rows: i32, offset: i32,
-                        prompt_rows: u8[:], wrapped_rows: u8[:]) {
-    if cols <= 0 || rows <= 1 || offset <= 0 || offset >= rows { return; }
-    let total = (rows as i64) * cols;
-    if total > cells.len { return; }
-    var tmp: Cell[>..] = [];
-    var r: i32 = 0;
-    while r < rows {
-        let phys = (offset + r) % rows;
-        var c: i32 = 0;
-        while c < cols { tmp.push(cells[(phys as i64) * cols + c]); c += 1; }
-        r += 1;
-    }
-    var i: i64 = 0;
-    while i < total { cells[i] = tmp[i]; i += 1; }
-    if prompt_rows.len >= rows {
-        var p: u8[>..] = [];
-        var k: i32 = 0;
-        while k < rows { p.push(prompt_rows[(offset + k) % rows]); k += 1; }
-        k = 0;
-        while k < rows { prompt_rows[k] = p[k]; k += 1; }
-    }
-    if wrapped_rows.len >= rows {
-        var w: u8[>..] = [];
-        var k: i32 = 0;
-        while k < rows { w.push(wrapped_rows[(offset + k) % rows]); k += 1; }
-        k = 0;
-        while k < rows { wrapped_rows[k] = w[k]; k += 1; }
-    }
-}
 
 fn push_kitty_keyboard(s: Screen&, flags: i32) {
     if s.kitty_keyboard_stack.len < 16 {
@@ -407,24 +333,31 @@ fn pop_kitty_keyboard(s: Screen&, count: i32) {
     }
 }
 
+inline fn ring_mod_val(x: i32, m: i32) -> i32 {
+    let r = x % m;
+    return if r < 0 { r + m } else { r };
+}
+
+inline fn ring_mod(s: Screen&, x: i32) -> i32 {
+    let m = if s.alt_screen { s.rows } else if s.ring_rows > 0 { s.ring_rows } else { s.rows };
+    return ring_mod_val(x, m);
+}
+
 inline fn phys_row(s: Screen&, r: i32) -> i32 {
     if s.rows <= 0 { return 0; }
-    let pr = (s.grid_offset + r) % s.rows;
-    return if pr < 0 { pr + s.rows } else { pr };
+    if s.alt_screen {
+        var ax = s.grid_offset + r;
+        if ax >= s.rows { ax -= s.rows; }
+        return s.ring_rows + ax;
+    }
+    let m = if s.ring_rows > 0 { s.ring_rows } else { s.rows };
+    var x = s.grid_offset + r;
+    if x >= m { x -= m; }
+    return x;
 }
 
 fn normalize_grid(s: Screen&) {
-    if s.grid_offset == 0 { return; }
-    cells_normalize_grid(s.cells[..], s.cols, s.rows, s.grid_offset,
-                         s.prompt_rows[..], s.wrapped_rows[..]);
-    if s.live_line_ids.len >= s.rows {
-        var tmp_ids: i64[>..] = [];
-        for r in 0..s.rows {
-            tmp_ids.push(s.live_line_ids[(s.grid_offset + r) % s.rows]);
-        }
-        for r in 0..s.rows { s.live_line_ids[r] = tmp_ids[r]; }
-    }
-    s.grid_offset = 0;
+    // Unified ring maps logical rows through phys_row; no compaction needed.
 }
 
 inline fn blank_cell(s: Screen&) -> Cell {
@@ -516,28 +449,33 @@ fn init(s: Screen&, cols: i32, rows: i32, fg: u32, bg: u32, sb_lines: i32, curso
     s.pri_sel.active = false;
     s.alt_sel.active = false;
 
-    let total = (c as i64) * r;
-    let b = blank_cell(s);
+    let total = ((r as i64) * c) * 2;
+    let b = blank_pcell(s);
+    s.sb_cells.clear();
     s.cells.clear();
-    s.alt_cells.clear();
     for _ in 0..total {
         s.cells.push(b);
-        s.alt_cells.push(b);
     }
 
     s.dirty_rows.clear();
     s.prompt_rows.clear();
     s.wrapped_rows.clear();
+    s.plain_rows.clear();
     s.live_line_ids.clear();
     s.alt_line_ids.clear();
     s.next_line_id = 1;
     for _ in 0..r {
-        s.dirty_rows.push(2);
         s.prompt_rows.push(0);
         s.wrapped_rows.push(0);
-        s.live_line_ids.push(s.next_line_id);
+        s.plain_rows.push(1);
+        s.live_line_ids.push(0);
+    }
+    for _ in 0..r {
+        s.dirty_rows.push(2);
+    }
+    for r0 in 0..r {
+        s.live_line_ids[r0] = s.next_line_id;
         s.next_line_id += 1;
-        s.alt_line_ids.push(0);
     }
     reset_tabs(s);
 
@@ -547,6 +485,9 @@ fn init(s: Screen&, cols: i32, rows: i32, fg: u32, bg: u32, sb_lines: i32, curso
 
     let cap = if sb_lines < 0 { 0 } else if sb_lines > 100000 { 100000 } else { sb_lines };
     s.sb_cap_lines = cap;
+    s.ring_rows = r;
+    s.grid_offset = 0;
+    s.saved_grid_offset = 0;
     s.sb_cols = c;
     s.sb_head = 0;
     s.sb_count = 0;
@@ -554,7 +495,6 @@ fn init(s: Screen&, cols: i32, rows: i32, fg: u32, bg: u32, sb_lines: i32, curso
     s.sb_ids_monotonic = true;
     s.live_ids_reordered = false;
     s.view_offset = 0;
-    s.sb_cells.clear();
     s.sb_prompt_rows.clear();
     s.sb_wrapped_rows.clear();
     s.sb_line_ids.clear();
@@ -603,19 +543,21 @@ fn clean_wide_boundary(s: Screen&, base: i64, col: i32) {
     if col < 0 || col >= s.cols { return; }
     let idx = base + col;
     if idx < 0 || idx >= s.cells.len { return; }
-    let cell = s.cells[idx];
-    if cell.flags == CELL_WIDE_CONT {
+    let prow = (base / s.cols) as i32;
+    if prow >= 0 && prow < s.plain_rows.len { s.plain_rows[prow] = 0; }
+    let pcell = s.cells[idx];
+    if pc_flags(pcell) == CELL_WIDE_CONT {
         if col > 0 {
             let left_idx = base + (col - 1);
             if left_idx >= 0 && left_idx < s.cells.len {
-                s.cells[left_idx] = erase_cell(s);
+                s.cells[left_idx] = pc_from_cell(erase_cell(s));
             }
         }
-    } else if cell.width == 2 {
+    } else if pc_width(pcell) == 2 {
         if col + 1 < s.cols {
             let right_idx = base + (col + 1);
             if right_idx >= 0 && right_idx < s.cells.len {
-                s.cells[right_idx] = erase_cell(s);
+                s.cells[right_idx] = pc_from_cell(erase_cell(s));
             }
         }
     }
@@ -755,7 +697,85 @@ inline fn on_sb_lines_dropped(s: Screen&, count: i32) {
     }
 }
 
-fn push_scrollback_row(s: Screen&, row: i32) {
+fn grow_ring(s: Screen&, want_sb: i32) {
+    if s.alt_screen || s.sb_cap_lines <= 0 { return; }
+    let max_slots = s.rows + s.sb_cap_lines;
+    if max_slots <= s.ring_rows { return; }
+    var new_ring = s.rows + (((want_sb + 511) / 512) * 512);
+    if new_ring > max_slots { new_ring = max_slots; }
+    if new_ring < s.rows { new_ring = s.rows; }
+    if new_ring <= s.ring_rows { return; }
+    let old_ring = s.ring_rows;
+    let old_off = s.grid_offset;
+    let sb_n = s.sb_count;
+    let b = blank_pcell(s);
+    let total = ((new_ring + s.rows) as i64) * s.cols;
+    var next: PCell[>..] = [];
+    while next.len < total { next.push(b); }
+    var a: i32 = 0;
+    let rows_copy = sb_n + s.rows;
+    while a < rows_copy {
+        let oldp = ring_mod_val(old_off + a - sb_n, old_ring);
+        let oldbase = (oldp as i64) * s.cols;
+        let newbase = (a as i64) * s.cols;
+        var c: i32 = 0;
+        while c < s.cols { next[newbase + c] = s.cells[oldbase + c]; c += 1; }
+        a += 1;
+    }
+    // Preserve alternate-screen region at its new offset.
+    var ar: i32 = 0;
+    while ar < s.rows {
+        let ob = ((old_ring + ar) as i64) * s.cols;
+        let nb = ((new_ring + ar) as i64) * s.cols;
+        var c: i32 = 0;
+        while c < s.cols {
+            if ob + c < s.cells.len { next[nb + c] = s.cells[ob + c]; }
+            c += 1;
+        }
+        ar += 1;
+    }
+    let new_off = if sb_n >= new_ring { sb_n % new_ring } else { sb_n };
+    var np: u8[>..] = [];
+    var nw: u8[>..] = [];
+    var npl: u8[>..] = [];
+    var ni: i64[>..] = [];
+    let has_alt_meta = s.prompt_rows.len > old_ring;
+    let meta_total = if has_alt_meta { new_ring + s.rows } else { new_ring };
+    while np.len < meta_total { np.push(0); nw.push(0); npl.push(0); ni.push(0); }
+    var r: i32 = 0;
+    while r < s.rows {
+        let oldpr = ring_mod_val(old_off + r, old_ring);
+        let newpr = ring_mod_val(new_off + r, new_ring);
+        if oldpr < s.prompt_rows.len { np[newpr] = s.prompt_rows[oldpr]; }
+        if oldpr < s.wrapped_rows.len { nw[newpr] = s.wrapped_rows[oldpr]; }
+        if oldpr < s.plain_rows.len { npl[newpr] = s.plain_rows[oldpr]; }
+        if oldpr < s.live_line_ids.len { ni[newpr] = s.live_line_ids[oldpr]; }
+        if has_alt_meta {
+            let oldar = old_ring + r;
+            let newar = new_ring + r;
+            if oldar < s.prompt_rows.len && newar < np.len { np[newar] = s.prompt_rows[oldar]; }
+            if oldar < s.wrapped_rows.len && newar < nw.len { nw[newar] = s.wrapped_rows[oldar]; }
+            if oldar < s.plain_rows.len && newar < npl.len { npl[newar] = s.plain_rows[oldar]; }
+            if oldar < s.live_line_ids.len && newar < ni.len { ni[newar] = s.live_line_ids[oldar]; }
+        }
+        r += 1;
+    }
+    s.cells.clear();
+    var i: i64 = 0;
+    while i < total { s.cells.push(next[i]); i += 1; }
+    s.prompt_rows.clear();
+    for i in 0..meta_total { s.prompt_rows.push(np[i]); }
+    s.wrapped_rows.clear();
+    for i in 0..meta_total { s.wrapped_rows.push(nw[i]); }
+    s.plain_rows.clear();
+    for i in 0..meta_total { s.plain_rows.push(npl[i]); }
+    s.live_line_ids.clear();
+    for i in 0..meta_total { s.live_line_ids.push(ni[i]); }
+    s.ring_rows = new_ring;
+    s.grid_offset = new_off;
+}
+
+inline fn push_scrollback_row(s: Screen&, row: i32) {
     if s.alt_screen || s.sb_cap_lines <= 0 || row < 0 || row >= s.rows { return; }
     var dst_line = s.sb_head + s.sb_count;
     if dst_line >= s.sb_cap_lines { dst_line -= s.sb_cap_lines; }
@@ -770,20 +790,6 @@ fn push_scrollback_row(s: Screen&, row: i32) {
         s.view_offset += 1;
         if s.view_offset > s.sb_count { s.view_offset = s.sb_count; }
     }
-
-    let dst_base = (dst_line as i64) * s.sb_cols;
-    let b = blank_cell(s);
-    let target = dst_base + s.sb_cols;
-    if s.sb_cells.len < target {
-        var new_cap = s.sb_cells.len + (512 as i64) * s.sb_cols;
-        let max_cap = (s.sb_cap_lines as i64) * s.sb_cols;
-        if new_cap > max_cap { new_cap = max_cap; }
-        if new_cap < target { new_cap = target; }
-        while s.sb_cells.len < new_cap {
-            s.sb_cells.push(b);
-        }
-    }
-
     while s.sb_prompt_rows.len <= dst_line { s.sb_prompt_rows.push(0); }
     while s.sb_wrapped_rows.len <= dst_line { s.sb_wrapped_rows.push(0); }
     while s.sb_line_ids.len <= dst_line { s.sb_line_ids.push(0); }
@@ -791,18 +797,59 @@ fn push_scrollback_row(s: Screen&, row: i32) {
     let pr = phys_row(s, row);
     let pushed_id = if pr < s.live_line_ids.len { s.live_line_ids[pr] } else { 0 };
     if s.sb_count > 1 && s.sb_ids_monotonic {
-        let prev_idx = (dst_line + s.sb_cap_lines - 1) % s.sb_cap_lines;
+        var prev_idx = dst_line - 1;
+        if prev_idx < 0 { prev_idx += s.sb_cap_lines; }
         if prev_idx < s.sb_line_ids.len && pushed_id <= s.sb_line_ids[prev_idx] {
             s.sb_ids_monotonic = false;
         }
     }
     s.sb_line_ids[dst_line] = pushed_id;
+    s.sb_prompt_rows[dst_line] = if pr < s.prompt_rows.len { s.prompt_rows[pr] } else { 0 };
+    s.sb_wrapped_rows[dst_line] = if pr < s.wrapped_rows.len { s.wrapped_rows[pr] } else { 0 };
     s.sel_cache_valid = false;
+}
 
-    screen_push_scrollback(s.sb_cells[..], s.sb_cols, dst_line,
-                           s.cells[..], s.cols, pr,
-                           s.sb_prompt_rows[..], s.sb_wrapped_rows[..],
-                           s.prompt_rows[..], s.wrapped_rows[..]);
+
+inline fn copy_row_cells(s: Screen&, src_row: i32, dst_row: i32) {
+    let src_base = (src_row as i64) * s.cols;
+    let dst_base = (dst_row as i64) * s.cols;
+    let sp = cell_ptr_at(s.cells[..], src_base);
+    let dp = cell_ptr_at(s.cells[..], dst_base);
+    if sp != 0 && dp != 0 {
+        screen_memcpy(dp, sp, (s.cols as u64) * CELL_BYTES);
+    } else {
+        var c: i32 = 0;
+        while c < s.cols { s.cells[dst_base + c] = s.cells[src_base + c]; c += 1; }
+    }
+}
+
+inline fn move_row_meta(s: Screen&, src_row: i32, dst_row: i32) {
+    if dst_row >= 0 && src_row >= 0 &&
+       dst_row < s.prompt_rows.len && src_row < s.prompt_rows.len {
+        s.prompt_rows[dst_row] = s.prompt_rows[src_row];
+    }
+    if dst_row >= 0 && src_row >= 0 &&
+       dst_row < s.wrapped_rows.len && src_row < s.wrapped_rows.len {
+        s.wrapped_rows[dst_row] = s.wrapped_rows[src_row];
+    }
+    if dst_row >= 0 && src_row >= 0 &&
+       dst_row < s.plain_rows.len && src_row < s.plain_rows.len {
+        s.plain_rows[dst_row] = s.plain_rows[src_row];
+    }
+    if dst_row >= 0 && src_row >= 0 &&
+       dst_row < s.live_line_ids.len && src_row < s.live_line_ids.len {
+        s.live_line_ids[dst_row] = s.live_line_ids[src_row];
+    }
+}
+
+inline fn reset_row_meta(s: Screen&, row: i32) {
+    if row >= 0 && row < s.prompt_rows.len { s.prompt_rows[row] = 0; }
+    if row >= 0 && row < s.wrapped_rows.len { s.wrapped_rows[row] = 0; }
+    if row >= 0 && row < s.plain_rows.len { s.plain_rows[row] = 0; }
+    if row >= 0 && row < s.live_line_ids.len {
+        s.live_line_ids[row] = s.next_line_id;
+        s.next_line_id += 1;
+    }
 }
 
 inline fn scroll_up(s: Screen&, top: i32, bottom: i32, n: i32) {
@@ -810,111 +857,87 @@ inline fn scroll_up(s: Screen&, top: i32, bottom: i32, n: i32) {
     let count = if n > (bottom - top + 1) { bottom - top + 1 } else { n };
 
     if top == 0 && bottom == s.rows - 1 {
-        if !s.alt_screen {
+        if !s.alt_screen && s.sb_cap_lines > 0 {
+            var want = s.sb_count + count;
+            if want > s.sb_cap_lines { want = s.sb_cap_lines; }
+            if want > s.ring_rows - s.rows { grow_ring(s, want); }
             for i in 0..count { push_scrollback_row(s, i); }
         }
-        s.grid_offset = (s.grid_offset + count) % s.rows;
+        let modn = if s.alt_screen { s.rows } else { s.ring_rows };
+        var ngo = s.grid_offset + count;
+        if ngo >= modn { ngo -= modn; }
+        if ngo >= modn { ngo = ring_mod_val(ngo, modn); }
+        s.grid_offset = ngo;
         let ec = erase_cell(s);
         for i in 0..count {
             let log_r = s.rows - count + i;
             let pr = phys_row(s, log_r);
             let base = (pr as i64) * s.cols;
             cells_fill(s.cells[..], base, s.cols, ec.fg, ec.bg);
-            if pr < s.prompt_rows.len { s.prompt_rows[pr] = 0; }
-            if pr < s.wrapped_rows.len { s.wrapped_rows[pr] = 0; }
-            if pr < s.live_line_ids.len {
-                s.live_line_ids[pr] = s.next_line_id;
-                s.next_line_id += 1;
+            reset_row_meta(s, pr);
+            if pr < s.plain_rows.len {
+                s.plain_rows[pr] = if ec.fg == s.default_fg && ec.bg == s.default_bg { 1 } else { 0 };
             }
         }
         s.full_redraw_frames = 2;
-        for r in 0..s.rows {
-            if r < s.dirty_rows.len { s.dirty_rows[r] = 2; }
-        }
         invalidate_sel_if_missing(s);
         return;
     }
 
-    normalize_grid(s);
     s.full_redraw_frames = 2;
-    let ec = erase_cell(s);
-    screen_scroll_up(s.cells[..], s.cols, top, bottom, count,
-                     s.prompt_rows[..], s.wrapped_rows[..], s.dirty_rows[..],
-                     ec.fg, ec.bg);
-    if s.live_line_ids.len >= s.rows {
-        let row_count = bottom - count + 1 - top;
-        for i in 0..row_count {
-            s.live_line_ids[top + i] = s.live_line_ids[top + count + i];
-        }
-        for i in 0..count {
-            s.live_line_ids[bottom - count + 1 + i] = s.next_line_id;
-            s.next_line_id += 1;
-        }
-        s.live_ids_reordered = true;
+    let row_count = bottom - count + 1 - top;
+    var r: i32 = 0;
+    while r < row_count {
+        let src = phys_row(s, top + count + r);
+        let dst = phys_row(s, top + r);
+        copy_row_cells(s, src, dst);
+        move_row_meta(s, src, dst);
+        r += 1;
     }
+    for d in top..(bottom + 1) {
+        if d < s.dirty_rows.len { s.dirty_rows[d] = 2; }
+    }
+    let ec = erase_cell(s);
+    let clear_top = bottom - count + 1;
+    r = clear_top;
+    while r <= bottom {
+        let pr = phys_row(s, r);
+        let base = (pr as i64) * s.cols;
+        cells_fill(s.cells[..], base, s.cols, ec.fg, ec.bg);
+        reset_row_meta(s, pr);
+        if pr < s.plain_rows.len {
+            s.plain_rows[pr] = if ec.fg == s.default_fg && ec.bg == s.default_bg { 1 } else { 0 };
+        }
+        r += 1;
+    }
+    s.live_ids_reordered = true;
     invalidate_sel_if_missing(s);
 }
 
 fn scroll_down(s: Screen&, top: i32, bottom: i32, n: i32) {
     if n <= 0 || top < 0 || bottom >= s.rows || top > bottom { return; }
     let count = if n > (bottom - top + 1) { bottom - top + 1 } else { n };
-
-    if top == 0 && bottom == s.rows - 1 {
-        s.grid_offset = (s.grid_offset - count) % s.rows;
-        if s.grid_offset < 0 { s.grid_offset += s.rows; }
-        let ec = erase_cell(s);
-        for i in 0..count {
-            let pr = phys_row(s, i);
-            let base = (pr as i64) * s.cols;
-            cells_fill(s.cells[..], base, s.cols, ec.fg, ec.bg);
-            if pr < s.prompt_rows.len { s.prompt_rows[pr] = 0; }
-            if pr < s.wrapped_rows.len { s.wrapped_rows[pr] = 0; }
-            if pr < s.live_line_ids.len {
-                s.live_line_ids[pr] = s.next_line_id;
-                s.next_line_id += 1;
-            }
-        }
-        s.full_redraw_frames = 2;
-        for r in 0..s.rows {
-            if r < s.dirty_rows.len { s.dirty_rows[r] = 2; }
-        }
-        invalidate_sel_if_missing(s);
-        return;
-    }
-
-    normalize_grid(s);
     s.full_redraw_frames = 2;
     let row_count = bottom - count + 1 - top;
-    cells_scroll_down(s.cells[..], s.cols, top, bottom, count);
     var r = row_count - 1;
     while r >= 0 {
-        let dst_r = top + count + r;
-        let src_r = top + r;
-        if dst_r < s.prompt_rows.len && src_r < s.prompt_rows.len {
-            s.prompt_rows[dst_r] = s.prompt_rows[src_r];
-        }
-        if dst_r < s.wrapped_rows.len && src_r < s.wrapped_rows.len {
-            s.wrapped_rows[dst_r] = s.wrapped_rows[src_r];
-        }
-        if dst_r < s.live_line_ids.len && src_r < s.live_line_ids.len {
-            s.live_line_ids[dst_r] = s.live_line_ids[src_r];
-        }
+        let src = phys_row(s, top + r);
+        let dst = phys_row(s, top + count + r);
+        copy_row_cells(s, src, dst);
+        move_row_meta(s, src, dst);
         r -= 1;
     }
-    for r in top..(bottom + 1) {
-        if r < s.dirty_rows.len { s.dirty_rows[r] = 2; }
+    for d in top..(bottom + 1) {
+        if d < s.dirty_rows.len { s.dirty_rows[d] = 2; }
     }
-
     let ec = erase_cell(s);
-    let clear_start = (top as i64) * s.cols;
-    let clear_total = (count as i64) * s.cols;
-    cells_fill(s.cells[..], clear_start, clear_total, ec.fg, ec.bg);
-    for r in top..(top + count) {
-        if r < s.prompt_rows.len { s.prompt_rows[r] = 0; }
-        if r < s.wrapped_rows.len { s.wrapped_rows[r] = 0; }
-        if r < s.live_line_ids.len {
-            s.live_line_ids[r] = s.next_line_id;
-            s.next_line_id += 1;
+    for k in 0..count {
+        let pr = phys_row(s, top + k);
+        let base = (pr as i64) * s.cols;
+        cells_fill(s.cells[..], base, s.cols, ec.fg, ec.bg);
+        reset_row_meta(s, pr);
+        if pr < s.plain_rows.len {
+            s.plain_rows[pr] = if ec.fg == s.default_fg && ec.bg == s.default_bg { 1 } else { 0 };
         }
     }
     s.live_ids_reordered = true;
@@ -953,9 +976,11 @@ fn put_codepoint(s: Screen&, cp: u32) {
         if utf8::is_combining(cp) {
             let prev_x = if s.wrap_pending { s.cx } else if s.cx > 0 { s.cx - 1 } else { 0 };
             let pr = phys_row(s, s.cy);
+            if pr < s.plain_rows.len { s.plain_rows[pr] = 0; }
             let idx = (pr as i64) * s.cols + prev_x;
             if idx >= 0 && idx < s.cells.len {
-                s.cells[idx].combining = cp;
+                let oldpc = s.cells[idx];
+                s.cells[idx].w3 = (oldpc.w3 & 0xFFE00000) | (cp & 0x1FFFFF);
                 mark_live_row_dirty(s, s.cy);
             }
         }
@@ -977,7 +1002,8 @@ fn put_codepoint(s: Screen&, cp: u32) {
         let pr = phys_row(s, s.cy);
         let pad_idx = (pr as i64) * s.cols + s.cx;
         invalidate_sel_if_live_cell_changed(s, s.cy, s.cx, 0x20);
-        s.cells[pad_idx] = erase_cell(s);
+        if pr < s.plain_rows.len { s.plain_rows[pr] = 0; }
+        s.cells[pad_idx] = pc_from_cell(erase_cell(s));
         mark_live_row_dirty(s, s.cy);
         if pr >= 0 && pr < s.wrapped_rows.len {
             s.wrapped_rows[pr] = 1;
@@ -989,6 +1015,7 @@ fn put_codepoint(s: Screen&, cp: u32) {
     let pr = phys_row(s, s.cy);
     let base = (pr as i64) * s.cols;
     invalidate_sel_if_live_cell_changed(s, s.cy, s.cx, cp);
+    if pr < s.plain_rows.len { s.plain_rows[pr] = 0; }
     if w == 2 && s.cx + 1 < s.cols {
         invalidate_sel_if_live_cell_changed(s, s.cy, s.cx + 1, 0);
     }
@@ -998,18 +1025,18 @@ fn put_codepoint(s: Screen&, cp: u32) {
     }
     let idx = base + s.cx;
     if w == 2 { s.has_wide_cells = true; }
-    s.cells[idx] = Cell {
+    s.cells[idx] = pc_from_cell(Cell {
         cp: cp, combining: 0, fg: s.cur_fg, bg: s.cur_bg,
         attrs: s.cur_attrs, width: w as! u8, flags: 0,
         ul_style: s.cur_ul_style, ul_color: s.cur_ul_color, link_id: s.cur_link_id,
-    };
+    });
 
     if w == 2 && s.cx + 1 < s.cols {
-        s.cells[idx + 1] = Cell {
+        s.cells[idx + 1] = pc_from_cell(Cell {
             cp: 0, combining: 0, fg: s.cur_fg, bg: s.cur_bg,
             attrs: s.cur_attrs, width: 0, flags: CELL_WIDE_CONT,
             ul_style: s.cur_ul_style, ul_color: s.cur_ul_color, link_id: s.cur_link_id,
-        };
+        });
     }
 
     mark_live_row_dirty(s, s.cy);
@@ -1033,13 +1060,19 @@ fn erase_display(s: Screen&, mode: i32) {
         let cur_pr = phys_row(s, s.cy);
         let cur_base = (cur_pr as i64) * s.cols;
         clean_wide_boundary(s, cur_base, s.cx);
-        for c in s.cx..s.cols { s.cells[cur_base + c] = ec; }
+        for c in s.cx..s.cols { s.cells[cur_base + c] = pc_from_cell(ec); }
         for r in (s.cy + 1)..s.rows {
             let pr = phys_row(s, r);
             let b = (pr as i64) * s.cols;
-            for c in 0..s.cols { s.cells[b + c] = ec; }
+            for c in 0..s.cols { s.cells[b + c] = pc_from_cell(ec); }
         }
-        for r in s.cy..s.rows { mark_live_row_dirty(s, r); }
+        for r in s.cy..s.rows {
+            let pr = phys_row(s, r);
+            if pr < s.plain_rows.len {
+                s.plain_rows[pr] = if ec.fg == s.default_fg && ec.bg == s.default_bg { 1 } else { 0 };
+            }
+            mark_live_row_dirty(s, r);
+        }
     } else if mode == 1 {
         for r in 0..s.cy {
             invalidate_sel_if_live_range_dirty(s, r, 0, s.cols - 1);
@@ -1048,26 +1081,36 @@ fn erase_display(s: Screen&, mode: i32) {
         for r in 0..s.cy {
             let pr = phys_row(s, r);
             let b = (pr as i64) * s.cols;
-            for c in 0..s.cols { s.cells[b + c] = ec; }
+            for c in 0..s.cols { s.cells[b + c] = pc_from_cell(ec); }
+            if pr < s.plain_rows.len {
+                s.plain_rows[pr] = if ec.fg == s.default_fg && ec.bg == s.default_bg { 1 } else { 0 };
+            }
         }
         let cur_pr = phys_row(s, s.cy);
         let cur_base = (cur_pr as i64) * s.cols;
         clean_wide_boundary(s, cur_base, s.cx);
-        for c in 0..(s.cx + 1) { if c < s.cols { s.cells[cur_base + c] = ec; } }
+        for c in 0..(s.cx + 1) { if c < s.cols { s.cells[cur_base + c] = pc_from_cell(ec); } }
+        if cur_pr < s.plain_rows.len {
+            s.plain_rows[cur_pr] = if ec.fg == s.default_fg && ec.bg == s.default_bg { 1 } else { 0 };
+        }
         for r in 0..(s.cy + 1) { mark_live_row_dirty(s, r); }
     } else if mode == 2 || mode == 3 {
-        for i in 0..s.cells.len { s.cells[i] = ec; }
         for r in 0..s.rows {
-            if r < s.prompt_rows.len { s.prompt_rows[r] = 0; }
-            if r < s.wrapped_rows.len { s.wrapped_rows[r] = 0; }
-            if r < s.live_line_ids.len {
-                s.live_line_ids[r] = s.next_line_id;
+            let pr = phys_row(s, r);
+            cells_fill(s.cells[..], (pr as i64) * s.cols, s.cols, ec.fg, ec.bg);
+            if pr < s.prompt_rows.len { s.prompt_rows[pr] = 0; }
+            if pr < s.wrapped_rows.len { s.wrapped_rows[pr] = 0; }
+            if pr < s.plain_rows.len {
+                s.plain_rows[pr] = if ec.fg == s.default_fg && ec.bg == s.default_bg { 1 } else { 0 };
+            }
+            if pr < s.live_line_ids.len {
+                s.live_line_ids[pr] = s.next_line_id;
                 s.next_line_id += 1;
             }
         }
-        s.grid_offset = 0;
         if mode == 3 {
             s.sb_head = 0; s.sb_count = 0; s.sb_dropped = 0; s.sb_ids_monotonic = true; s.live_ids_reordered = false; s.view_offset = 0;
+            s.sb_prompt_rows.clear(); s.sb_wrapped_rows.clear(); s.sb_line_ids.clear();
             s.sel_active = false;
             s.sel_cache_valid = false;
         } else {
@@ -1082,18 +1125,22 @@ fn erase_display(s: Screen&, mode: i32) {
 fn erase_line(s: Screen&, mode: i32) {
     s.wrap_pending = false;
     let ec = erase_cell(s);
-    let base = (phys_row(s, s.cy) as i64) * s.cols;
+    let elr = phys_row(s, s.cy);
+    if elr < s.plain_rows.len {
+        s.plain_rows[elr] = if ec.fg == s.default_fg && ec.bg == s.default_bg { 1 } else { 0 };
+    }
+    let base = (elr as i64) * s.cols;
     if mode == 0 {
         invalidate_sel_if_live_range_dirty(s, s.cy, s.cx, s.cols - 1);
         clean_wide_boundary(s, base, s.cx);
-        for c in s.cx..s.cols { s.cells[base + c] = ec; }
+        for c in s.cx..s.cols { s.cells[base + c] = pc_from_cell(ec); }
     } else if mode == 1 {
         invalidate_sel_if_live_range_dirty(s, s.cy, 0, s.cx);
         clean_wide_boundary(s, base, s.cx);
-        for c in 0..(s.cx + 1) { s.cells[base + c] = ec; }
+        for c in 0..(s.cx + 1) { s.cells[base + c] = pc_from_cell(ec); }
     } else if mode == 2 {
         invalidate_sel_if_live_range_dirty(s, s.cy, 0, s.cols - 1);
-        for c in 0..s.cols { s.cells[base + c] = ec; }
+        for c in 0..s.cols { s.cells[base + c] = pc_from_cell(ec); }
     }
     mark_live_row_dirty(s, s.cy);
 }
@@ -1110,6 +1157,8 @@ fn insert_chars(s: Screen&, n: i32) {
     if n <= 0 { return; }
     let count = if n > (s.cols - s.cx) { s.cols - s.cx } else { n };
     invalidate_sel_if_live_range_dirty(s, s.cy, s.cx, s.cols - 1);
+    let chg_pr = phys_row(s, s.cy);
+    if chg_pr < s.plain_rows.len { s.plain_rows[chg_pr] = 0; }
     let base = (phys_row(s, s.cy) as i64) * s.cols;
     clean_wide_boundary(s, base, s.cx);
     clean_wide_boundary(s, base, s.cols - 1);
@@ -1119,7 +1168,7 @@ fn insert_chars(s: Screen&, n: i32) {
         c -= 1;
     }
     let ec = erase_cell(s);
-    for c2 in s.cx..(s.cx + count) { s.cells[base + c2] = ec; }
+    for c2 in s.cx..(s.cx + count) { s.cells[base + c2] = pc_from_cell(ec); }
     mark_live_row_dirty(s, s.cy);
 }
 
@@ -1127,6 +1176,8 @@ fn delete_chars(s: Screen&, n: i32) {
     if n <= 0 { return; }
     let count = if n > (s.cols - s.cx) { s.cols - s.cx } else { n };
     invalidate_sel_if_live_range_dirty(s, s.cy, s.cx, s.cols - 1);
+    let chg_pr = phys_row(s, s.cy);
+    if chg_pr < s.plain_rows.len { s.plain_rows[chg_pr] = 0; }
     let base = (phys_row(s, s.cy) as i64) * s.cols;
     clean_wide_boundary(s, base, s.cx);
     clean_wide_boundary(s, base, s.cols - count);
@@ -1134,7 +1185,7 @@ fn delete_chars(s: Screen&, n: i32) {
         s.cells[base + c] = s.cells[base + (c + count)];
     }
     let ec = erase_cell(s);
-    for c2 in (s.cols - count)..s.cols { s.cells[base + c2] = ec; }
+    for c2 in (s.cols - count)..s.cols { s.cells[base + c2] = pc_from_cell(ec); }
     mark_live_row_dirty(s, s.cy);
 }
 
@@ -1142,11 +1193,13 @@ fn erase_chars(s: Screen&, n: i32) {
     if n <= 0 { return; }
     let count = if n > (s.cols - s.cx) { s.cols - s.cx } else { n };
     invalidate_sel_if_live_range_dirty(s, s.cy, s.cx, s.cx + count - 1);
+    let chg_pr = phys_row(s, s.cy);
+    if chg_pr < s.plain_rows.len { s.plain_rows[chg_pr] = 0; }
     let base = (phys_row(s, s.cy) as i64) * s.cols;
     clean_wide_boundary(s, base, s.cx);
     clean_wide_boundary(s, base, s.cx + count - 1);
     let ec = erase_cell(s);
-    for c in s.cx..(s.cx + count) { s.cells[base + c] = ec; }
+    for c in s.cx..(s.cx + count) { s.cells[base + c] = pc_from_cell(ec); }
     mark_live_row_dirty(s, s.cy);
 }
 
@@ -1163,19 +1216,7 @@ fn tab_forward(s: Screen&) {
 }
 
 fn swap_buffers(s: Screen&) {
-    normalize_grid(s);
-    let n = if s.cells.len < s.alt_cells.len { s.cells.len } else { s.alt_cells.len };
-    for i in 0..n {
-        let tmp = s.cells[i]; s.cells[i] = s.alt_cells[i]; s.alt_cells[i] = tmp;
-    }
-    while s.alt_line_ids.len < s.rows { s.alt_line_ids.push(0); }
-    for r in 0..s.rows {
-        if r < s.live_line_ids.len && r < s.alt_line_ids.len {
-            let tid = s.live_line_ids[r];
-            s.live_line_ids[r] = s.alt_line_ids[r];
-            s.alt_line_ids[r] = tid;
-        }
-    }
+    // Main ring and alternate buffer have separate regions in s.cells; no copy needed.
 }
 
 fn save_sel(s: Screen&, to_alt: bool) {
@@ -1221,27 +1262,37 @@ fn enter_alt_screen(s: Screen&, save_cursor: bool, clear_alt: bool) {
         s.alt_saved_origin_mode = s.origin_mode;
     }
     save_sel(s, false);
-    swap_buffers(s);
+    s.saved_grid_offset = s.grid_offset;
+    while s.prompt_rows.len < s.ring_rows + s.rows { s.prompt_rows.push(0); }
+    while s.wrapped_rows.len < s.ring_rows + s.rows { s.wrapped_rows.push(0); }
+    while s.plain_rows.len < s.ring_rows + s.rows { s.plain_rows.push(0); }
+    while s.live_line_ids.len < s.ring_rows + s.rows { s.live_line_ids.push(0); }
     s.alt_screen = true;
     s.view_offset = 0;
+    s.grid_offset = 0;
     s.scroll_top = 0; s.scroll_bottom = s.rows - 1;
     if clear_alt {
         s.sel_active = false;
         s.sel_cache_valid = false;
         s.alt_sel.active = false;
         let b = blank_cell(s);
-        for i in 0..s.cells.len { s.cells[i] = b; }
         for r in 0..s.rows {
-            if r < s.live_line_ids.len {
-                s.live_line_ids[r] = s.next_line_id;
+            let pr = phys_row(s, r);
+            cells_fill(s.cells[..], (pr as i64) * s.cols, s.cols, b.fg, b.bg);
+            if pr < s.prompt_rows.len { s.prompt_rows[pr] = 0; }
+            if pr < s.wrapped_rows.len { s.wrapped_rows[pr] = 0; }
+            if pr < s.plain_rows.len { s.plain_rows[pr] = 1; }
+            if pr < s.live_line_ids.len {
+                s.live_line_ids[pr] = s.next_line_id;
                 s.next_line_id += 1;
             }
         }
         s.cx = 0; s.cy = 0;
     } else {
         for r in 0..s.rows {
-            if r < s.live_line_ids.len && s.live_line_ids[r] == 0 {
-                s.live_line_ids[r] = s.next_line_id;
+            let pr = phys_row(s, r);
+            if pr < s.live_line_ids.len && s.live_line_ids[pr] == 0 {
+                s.live_line_ids[pr] = s.next_line_id;
                 s.next_line_id += 1;
             }
         }
@@ -1253,8 +1304,8 @@ fn enter_alt_screen(s: Screen&, save_cursor: bool, clear_alt: bool) {
 fn leave_alt_screen(s: Screen&, restore_cursor: bool) {
     if !s.alt_screen { return; }
     save_sel(s, true);
-    swap_buffers(s);
     s.alt_screen = false;
+    s.grid_offset = s.saved_grid_offset;
     s.mouse_mode = 0;
     s.mouse_sgr = false;
     s.kitty_keyboard_flags = 0;
@@ -1295,96 +1346,173 @@ fn map_offset_to_reflow(len: i32, line_start_row: i32, nc: i32, char_off: i32, c
     return line_start_row + last_sub, col;
 }
 
+fn resize_main_simple(s: Screen&, nc: i32, nr: i32) {
+    if s.alt_screen { return; }
+    let old_cols = s.cols;
+    let old_rows = s.rows;
+    let old_ring = s.ring_rows;
+    let old_off = s.grid_offset;
+    let old_sb = s.sb_count;
+    let old_cap = s.sb_cap_lines;
+    let b = blank_pcell(s);
+    var sbp: u8[>..] = [];
+    var sbw: u8[>..] = [];
+    var sbid: i64[>..] = [];
+    for i in 0..old_sb {
+        let idx = (s.sb_head + i) % old_cap;
+        sbp.push(if idx < s.sb_prompt_rows.len { s.sb_prompt_rows[idx] } else { 0 });
+        sbw.push(if idx < s.sb_wrapped_rows.len { s.sb_wrapped_rows[idx] } else { 0 });
+        sbid.push(if idx < s.sb_line_ids.len { s.sb_line_ids[idx] } else { 0 });
+    }
+    var lp: u8[>..] = [];
+    var lw: u8[>..] = [];
+    var li: i64[>..] = [];
+    let minr = if old_rows < nr { old_rows } else { nr };
+    for r in 0..minr {
+        let pr = ring_mod_val(old_off + r, old_ring);
+        lp.push(if pr < s.prompt_rows.len { s.prompt_rows[pr] } else { 0 });
+        lw.push(if pr < s.wrapped_rows.len { s.wrapped_rows[pr] } else { 0 });
+        li.push(if pr < s.live_line_ids.len { s.live_line_ids[pr] } else { 0 });
+    }
+    let minc_h = if old_cols < nc { old_cols } else { nc };
+    let new_ring = nr + old_sb;
+    var next: PCell[>..] = [];
+    let total = ((new_ring + nr) as i64) * nc;
+    while next.len < total { next.push(b); }
+    for i in 0..old_sb {
+        let oldp = ring_mod_val(old_off + i - old_sb, old_ring);
+        let sb_base = (oldp as i64) * old_cols;
+        let db = (i as i64) * nc;
+        var c: i32 = 0;
+        while c < minc_h {
+            if sb_base + c < s.cells.len { next[db + c] = s.cells[sb_base + c]; }
+            c += 1;
+        }
+    }
+    for r in 0..minr {
+        let oldp = ring_mod_val(old_off + r, old_ring);
+        let sr_base = (oldp as i64) * old_cols;
+        let db = ((old_sb + r) as i64) * nc;
+        var c: i32 = 0;
+        while c < minc_h {
+            if sr_base + c < s.cells.len { next[db + c] = s.cells[sr_base + c]; }
+            c += 1;
+        }
+    }
+    s.cells.clear();
+    var k: i64 = 0;
+    while k < total { s.cells.push(next[k]); k += 1; }
+    s.cols = nc; s.rows = nr;
+    s.sb_cols = nc;
+    s.sb_head = 0;
+    s.sb_count = old_sb;
+    s.ring_rows = new_ring;
+    s.grid_offset = old_sb;
+    s.saved_grid_offset = old_sb;
+    s.prompt_rows.clear(); s.wrapped_rows.clear(); s.live_line_ids.clear(); s.plain_rows.clear();
+    for _ in 0..new_ring { s.prompt_rows.push(0); s.wrapped_rows.push(0); s.live_line_ids.push(0); s.plain_rows.push(0); }
+    for r in 0..minr {
+        s.prompt_rows[old_sb + r] = lp[r];
+        s.wrapped_rows[old_sb + r] = lw[r];
+        s.live_line_ids[old_sb + r] = li[r];
+    }
+    for r in minr..nr {
+        s.live_line_ids[old_sb + r] = s.next_line_id;
+        s.next_line_id += 1;
+    }
+    s.dirty_rows.clear();
+    for _ in 0..nr { s.dirty_rows.push(2); }
+    s.alt_line_ids.clear();
+    for _ in 0..nr { s.alt_line_ids.push(0); }
+    s.sb_prompt_rows.clear(); s.sb_wrapped_rows.clear(); s.sb_line_ids.clear();
+    for i in 0..old_sb { s.sb_prompt_rows.push(sbp[i]); s.sb_wrapped_rows.push(sbw[i]); s.sb_line_ids.push(sbid[i]); }
+    s.view_offset = 0;
+    s.scroll_top = 0; s.scroll_bottom = nr - 1;
+    clamp_cursor(s);
+    s.sel_cache_valid = false;
+    s.full_redraw_frames = 2;
+    s.sb_ids_monotonic = true;
+    s.live_ids_reordered = false;
+}
+
 fn resize(s: Screen&, new_cols: i32, new_rows: i32) {
+    let nc = if new_cols < 2 { 2 } else if new_cols > MAX_COLS { MAX_COLS } else { new_cols };
+    let nr = if new_rows < 2 { 2 } else if new_rows > MAX_ROWS { MAX_ROWS } else { new_rows };
+    if nc == s.cols && nr == s.rows { return; }
+    if !s.alt_screen {
+        resize_main(s, nc, nr);
+        return;
+    }
+    if s.alt_screen {
+        // Snapshot alternate screen, resize main (including scrollback reflow),
+        // then recreate the alternate grid with the new size.
+        let sc = s.cols;
+        let sr = s.rows;
+        var snap_cells: PCell[>..] = [];
+        var snap_wrap: u8[>..] = [];
+        var snap_prompt: u8[>..] = [];
+        var snap_ids: i64[>..] = [];
+        for r in 0..sr {
+            let pr = phys_row(s, r);
+            let base = (pr as i64) * sc;
+            var c: i32 = 0;
+            while c < sc {
+                if base + c < s.cells.len { snap_cells.push(s.cells[base + c]); }
+                else { snap_cells.push(blank_pcell(s)); }
+                c += 1;
+            }
+            snap_wrap.push(if pr < s.wrapped_rows.len { s.wrapped_rows[pr] } else { 0 });
+            snap_prompt.push(if pr < s.prompt_rows.len { s.prompt_rows[pr] } else { 0 });
+            snap_ids.push(if pr < s.live_line_ids.len { s.live_line_ids[pr] } else { 0 });
+        }
+        let acx = s.cx; let acy = s.cy;
+        let afg = s.cur_fg; let abg = s.cur_bg;
+        let aattrs = s.cur_attrs; let aul_style = s.cur_ul_style; let aul_color = s.cur_ul_color;
+        let awrap = s.autowrap; let aorigin = s.origin_mode;
+        let amouse = s.mouse_mode; let asgr = s.mouse_sgr;
+        let akitty = s.kitty_keyboard_flags;
+        leave_alt_screen(s, true);
+        resize_main_simple(s, nc, nr);
+        enter_alt_screen(s, true, true);
+        let min_r = if sr < nr { sr } else { nr };
+        let min_c = if sc < nc { sc } else { nc };
+        for r in 0..min_r {
+            let pr = phys_row(s, r);
+            let srcbase = (r as i64) * sc;
+            let dstbase = (pr as i64) * nc;
+            var c: i32 = 0;
+            while c < min_c {
+                if srcbase + c < snap_cells.len && dstbase + c < s.cells.len {
+                    s.cells[dstbase + c] = snap_cells[srcbase + c];
+                }
+                c += 1;
+            }
+            if pr < s.wrapped_rows.len { s.wrapped_rows[pr] = snap_wrap[r]; }
+            if pr < s.prompt_rows.len { s.prompt_rows[pr] = snap_prompt[r]; }
+            if pr < s.plain_rows.len { s.plain_rows[pr] = 0; }
+            if pr < s.live_line_ids.len { s.live_line_ids[pr] = snap_ids[r]; }
+        }
+        s.cx = if acx < 0 { 0 } else if acx >= nc { nc - 1 } else { acx };
+        s.cy = if acy < 0 { 0 } else if acy >= nr { nr - 1 } else { acy };
+        s.cur_fg = afg; s.cur_bg = abg; s.cur_attrs = aattrs;
+        s.cur_ul_style = aul_style; s.cur_ul_color = aul_color;
+        s.autowrap = awrap; s.origin_mode = aorigin;
+        s.mouse_mode = amouse; s.mouse_sgr = asgr;
+        s.kitty_keyboard_flags = akitty;
+        mark_all_dirty(s);
+        return;
+    }
+}
+
+fn resize_main(s: Screen&, new_cols: i32, new_rows: i32) {
     let nc = if new_cols < 2 { 2 } else if new_cols > MAX_COLS { MAX_COLS } else { new_cols };
     let nr = if new_rows < 2 { 2 } else if new_rows > MAX_ROWS { MAX_ROWS } else { new_rows };
     if nc == s.cols && nr == s.rows { return; }
     normalize_grid(s);
 
-    let b = blank_cell(s);
+    let b = blank_pcell(s);
 
-    if s.alt_screen {
-        let total = (nc as i64) * nr;
-        var next_cells: Cell[>..] = [];
-        for _ in 0..total { next_cells.push(b); }
-        let min_r = if nr < s.rows { nr } else { s.rows };
-        let min_c = if nc < s.cols { nc } else { s.cols };
-        for r in 0..min_r {
-            let src = (r as i64) * s.cols;
-            let dst = (r as i64) * nc;
-            for c in 0..min_c { next_cells[dst + c] = s.cells[src + c]; }
-        }
-        s.cells.clear();
-        for i in 0..total { s.cells.push(next_cells[i]); }
-
-        var next_alt: Cell[>..] = [];
-        for _ in 0..total { next_alt.push(b); }
-        for r in 0..min_r {
-            let src = (r as i64) * s.cols;
-            let dst = (r as i64) * nc;
-            for c in 0..min_c {
-                if src + c < s.alt_cells.len {
-                    next_alt[dst + c] = s.alt_cells[src + c];
-                }
-            }
-        }
-        s.alt_cells.clear();
-        for i in 0..total { s.alt_cells.push(next_alt[i]); }
-
-        s.cols = nc; s.rows = nr;
-        s.scroll_top = 0; s.scroll_bottom = nr - 1;
-        clamp_cursor(s);
-        reset_tabs(s);
-        s.prompt_rows.clear();
-        s.wrapped_rows.clear();
-        s.dirty_rows.clear();
-        var next_live_ids: i64[>..] = [];
-        for r in 0..nr {
-            s.prompt_rows.push(0);
-            s.wrapped_rows.push(0);
-            s.dirty_rows.push(2);
-            if r < min_r && r < s.live_line_ids.len && s.live_line_ids[r] != 0 {
-                next_live_ids.push(s.live_line_ids[r]);
-            } else {
-                next_live_ids.push(s.next_line_id);
-                s.next_line_id += 1;
-            }
-        }
-        s.live_line_ids.clear();
-        for r in 0..nr { s.live_line_ids.push(next_live_ids[r]); }
-        var next_alt_ids: i64[>..] = [];
-        for r in 0..nr {
-            next_alt_ids.push(if r < min_r && r < s.alt_line_ids.len { s.alt_line_ids[r] } else { 0 });
-        }
-        s.alt_line_ids.clear();
-        for r in 0..nr { s.alt_line_ids.push(next_alt_ids[r]); }
-
-        if s.sel_active {
-            let r0 = abs_for_line_id(s, s.sel_id0);
-            let r1 = abs_for_line_id(s, s.sel_id1);
-            let max_c = nc - 1;
-            let last_id = s.live_line_ids[nr - 1];
-            if (r0 < 0 && r1 < 0) ||
-               (s.sel_mode == SEL_BLOCK && s.sel_x0 > max_c && s.sel_x1 > max_c) ||
-               (s.sel_id0 == s.sel_id1 && s.sel_x0 > max_c && s.sel_x1 > max_c) {
-                s.sel_active = false;
-            } else {
-                if r0 < 0 { s.sel_id0 = last_id; }
-                if r1 < 0 { s.sel_id1 = last_id; }
-                if abs_for_line_id(s, s.sel_anchor_id0) < 0 { s.sel_anchor_id0 = s.sel_id0; }
-                if abs_for_line_id(s, s.sel_anchor_id1) < 0 { s.sel_anchor_id1 = s.sel_id1; }
-                if s.sel_x0 < 0 { s.sel_x0 = 0; } else if s.sel_x0 > max_c { s.sel_x0 = max_c; }
-                if s.sel_x1 < 0 { s.sel_x1 = 0; } else if s.sel_x1 > max_c { s.sel_x1 = max_c; }
-                if s.sel_anchor_x0 < 0 { s.sel_anchor_x0 = 0; } else if s.sel_anchor_x0 > max_c { s.sel_anchor_x0 = max_c; }
-                if s.sel_anchor_x1 < 0 { s.sel_anchor_x1 = 0; } else if s.sel_anchor_x1 > max_c { s.sel_anchor_x1 = max_c; }
-            }
-            s.sel_cache_valid = false;
-        }
-        s.full_redraw_frames = 2;
-        return;
-    }
-
-    // Normal screen reflow:
+// Normal screen reflow:
     // 1. Determine active content boundary on the live screen.
     // Any trailing blank rows strictly below max(cursor_y, last_non_space_row)
     // are empty padding and must NOT be collected into logical lines or pushed into scrollback!
@@ -1396,8 +1524,8 @@ fn resize(s: Screen&, new_cols: i32, new_rows: i32) {
         let base = (pr as i64) * s.cols;
         var has_content = false;
         for c in 0..s.cols {
-            let cell = s.cells[base + c];
-            if cell.cp != 0x20 || cell.attrs != 0 || cell.combining != 0 || cell.link_id != 0 {
+            let pcell = s.cells[base + c];
+            if pc_cp(pcell) != 0x20 || pc_attrs(pcell) != 0 || pc_combining(pcell) != 0 || pc_link(pcell) != 0 {
                 has_content = true;
                 break;
             }
@@ -1456,7 +1584,7 @@ fn resize(s: Screen&, new_cols: i32, new_rows: i32) {
         if pts_y[4] >= total_src_lines { pts_y[4] = total_src_lines - 1; }
     }
 
-    var logical_lines: Cell[>..] = [];
+    var logical_lines: PCell[>..] = [];
     var line_offsets: i32[>..] = [];
     var line_lengths: i32[>..] = [];
     var line_prompts: u8[>..] = [];
@@ -1475,14 +1603,16 @@ fn resize(s: Screen&, new_cols: i32, new_rows: i32) {
             if lidx < s.sb_wrapped_rows.len { s.sb_wrapped_rows[lidx] } else { 0 }
         } else {
             let lr = abs_r - s.sb_count;
-            if lr < s.wrapped_rows.len { s.wrapped_rows[lr] } else { 0 }
+            let pr = phys_row(s, lr);
+            if pr < s.wrapped_rows.len { s.wrapped_rows[pr] } else { 0 }
         };
         let is_prompt = if is_sb {
             let lidx = (s.sb_head + abs_r) % s.sb_cap_lines;
             if lidx < s.sb_prompt_rows.len { s.sb_prompt_rows[lidx] } else { 0 }
         } else {
             let lr = abs_r - s.sb_count;
-            if lr < s.prompt_rows.len { s.prompt_rows[lr] } else { 0 }
+            let pr = phys_row(s, lr);
+            if pr < s.prompt_rows.len { s.prompt_rows[pr] } else { 0 }
         };
         if cur_line_len == 0 && is_prompt != 0 { cur_line_prompt = 1; }
 
@@ -1536,7 +1666,7 @@ fn resize(s: Screen&, new_cols: i32, new_rows: i32) {
         }
 
         for c in 0..row_end {
-            logical_lines.push(history_cell(s, abs_r, c));
+            logical_lines.push(pc_from_cell(history_cell(s, abs_r, c)));
             cur_line_len += 1;
         }
 
@@ -1551,7 +1681,7 @@ fn resize(s: Screen&, new_cols: i32, new_rows: i32) {
     }
 
     // 2. Reflow logical lines into new column width nc
-    var reflowed_rows: Cell[>..] = [];
+    var reflowed_rows: PCell[>..] = [];
     var reflowed_wrapped: u8[>..] = [];
     var reflowed_prompts: u8[>..] = [];
     var cursor_reflowed_row: i32 = -1;
@@ -1635,78 +1765,80 @@ fn resize(s: Screen&, new_cols: i32, new_rows: i32) {
     s.cols = nc; s.rows = nr;
     s.sb_cols = nc;
     s.sb_head = 0;
-    s.sb_count = if sb_count > s.sb_cap_lines { s.sb_cap_lines } else { sb_count };
+    var dropped_reflow: i32 = 0;
+    var sb_take_count: i32 = 0;
+    if s.sb_cap_lines > 0 && sb_count > 0 {
+        let sb_take_start = if sb_count > s.sb_cap_lines { sb_count - s.sb_cap_lines } else { 0 };
+        dropped_reflow = sb_take_start;
+        sb_take_count = sb_count - sb_take_start;
+    } else if sb_count > 0 {
+        dropped_reflow = sb_count;
+    }
+    let new_ring = nr + sb_take_count;
+    s.ring_rows = new_ring;
+    s.grid_offset = sb_take_count;
+    s.saved_grid_offset = sb_take_count;
+    s.sb_count = sb_take_count;
 
     s.cells.clear();
     s.wrapped_rows.clear();
     s.prompt_rows.clear();
+    s.plain_rows.clear();
     s.dirty_rows.clear();
     s.live_line_ids.clear();
     s.alt_line_ids.clear();
-    for _ in 0..nr {
+    let meta_total = new_ring;
+    for _ in 0..meta_total {
         s.wrapped_rows.push(0);
         s.prompt_rows.push(0);
-        s.dirty_rows.push(2);
+        s.plain_rows.push(0);
         s.live_line_ids.push(0);
-        s.alt_line_ids.push(0);
     }
-    for _ in 0..((nc as i64) * nr) { s.cells.push(b); }
-    s.alt_cells.clear();
-    for _ in 0..((nc as i64) * nr) { s.alt_cells.push(b); }
+    for _ in 0..nr { s.dirty_rows.push(2); }
+    for _ in 0..nr { s.alt_line_ids.push(0); }
+    for _ in 0..((nc as i64) * ((new_ring + nr) as i64)) { s.cells.push(b); }
 
     let live_rows_to_copy = if total_reflowed - live_start_row < nr { total_reflowed - live_start_row } else { nr };
     for r in 0..live_rows_to_copy {
         let src_r = live_start_row + r;
         let src_base = (src_r as i64) * nc;
-        let dst_base = (r as i64) * nc;
+        let dst_base = ((sb_take_count + r) as i64) * nc;
         for c in 0..nc {
             s.cells[dst_base + c] = reflowed_rows[src_base + c];
         }
-        s.wrapped_rows[r] = reflowed_wrapped[src_r];
-        s.prompt_rows[r] = reflowed_prompts[src_r];
-        s.live_line_ids[r] = reflowed_ids[src_r];
+        s.wrapped_rows[sb_take_count + r] = reflowed_wrapped[src_r];
+        s.prompt_rows[sb_take_count + r] = reflowed_prompts[src_r];
+        s.live_line_ids[sb_take_count + r] = reflowed_ids[src_r];
     }
     for r in live_rows_to_copy..nr {
-        s.live_line_ids[r] = s.next_line_id;
+        s.live_line_ids[sb_take_count + r] = s.next_line_id;
         s.next_line_id += 1;
     }
 
-    s.sb_cells.clear();
     s.sb_prompt_rows.clear();
     s.sb_wrapped_rows.clear();
     s.sb_line_ids.clear();
-    s.sb_cols = nc;
-    s.sb_head = 0;
-    s.sb_count = 0;
     s.sb_ids_monotonic = true;
     s.live_ids_reordered = false;
-    var dropped_reflow: i32 = 0;
-    if s.sb_cap_lines > 0 && sb_count > 0 {
-        let sb_take_start = if sb_count > s.sb_cap_lines { sb_count - s.sb_cap_lines } else { 0 };
-        dropped_reflow = sb_take_start;
-        let sb_take_count = sb_count - sb_take_start;
+    if sb_take_count > 0 {
         for i in 0..sb_take_count {
-            let src_r = sb_take_start + i;
+            let src_r = dropped_reflow + i;
             let src_base = (src_r as i64) * nc;
             let dst_base = (i as i64) * nc;
-            while s.sb_cells.len < dst_base + nc { s.sb_cells.push(b); }
             for c in 0..nc {
-                s.sb_cells[dst_base + c] = reflowed_rows[src_base + c];
+                s.cells[dst_base + c] = reflowed_rows[src_base + c];
             }
             s.sb_wrapped_rows.push(reflowed_wrapped[src_r]);
             s.sb_prompt_rows.push(reflowed_prompts[src_r]);
             s.sb_line_ids.push(reflowed_ids[src_r]);
         }
-        s.sb_count = sb_take_count;
-    } else if sb_count > 0 {
-        dropped_reflow = sb_count;
     }
     s.sb_dropped += dropped_reflow;
 
     s.cy = cursor_reflowed_row - live_start_row;
     s.cx = cursor_reflowed_col;
     clamp_cursor(s);
-    if s.cx > 0 && s.cells[(s.cy as i64) * nc + s.cx].flags == CELL_WIDE_CONT {
+    if s.cx > 0 && pc_flags(s.cells[(phys_row(s, s.cy) as i64) * nc + s.cx]) == CELL_WIDE_CONT {
         s.cx -= 1;
     }
 
@@ -1780,18 +1912,13 @@ fn history_cell(s: Screen&, abs_line: i32, col: i32) -> Cell {
     if s.alt_screen {
         if abs_line < 0 || abs_line >= s.rows { return blank_cell(s); }
         let pr = phys_row(s, abs_line);
-        return s.cells[(pr as i64) * s.cols + col];
+        return pc_unpack(s.cells[(pr as i64) * s.cols + col]);
     }
     if abs_line < 0 || abs_line >= s.sb_count + s.rows { return blank_cell(s); }
-    if abs_line < s.sb_count {
-        if col >= s.sb_cols { return blank_cell(s); }
-        let line_idx = (s.sb_head + abs_line) % s.sb_cap_lines;
-        let idx = (line_idx as i64) * s.sb_cols + col;
-        return if idx >= 0 && idx < s.sb_cells.len { s.sb_cells[idx] } else { blank_cell(s) };
-    }
-    let live_row = abs_line - s.sb_count;
-    let pr = phys_row(s, live_row);
-    return s.cells[(pr as i64) * s.cols + col];
+    var pr = s.grid_offset + abs_line - s.sb_count;
+    if pr < 0 { pr += s.ring_rows; } else if pr >= s.ring_rows { pr -= s.ring_rows; }
+    let idx = (pr as i64) * s.cols + col;
+    return if idx >= 0 && idx < s.cells.len { pc_unpack(s.cells[idx]) } else { blank_cell(s) };
 }
 
 fn history_is_prompt(s: Screen&, abs_line: i32) -> bool {
@@ -1881,7 +2008,7 @@ fn visible_cell(s: Screen&, col: i32, row: i32) -> Cell {
     if col < 0 || col >= s.cols || row < 0 || row >= s.rows { return blank_cell(s); }
     if s.view_offset == 0 || s.alt_screen {
         let pr = phys_row(s, row);
-        return s.cells[(pr as i64) * s.cols + col];
+        return pc_unpack(s.cells[(pr as i64) * s.cols + col]);
     }
     let abs_line = s.sb_count - s.view_offset + row;
     return history_cell(s, abs_line, col);
@@ -2568,7 +2695,7 @@ fn is_selected(s: Screen&, col: i32, row: i32) -> bool {
     return is_abs_cell_selected(s, visible_row_to_abs(s, row), col);
 }
 
-fn sel_overlaps_live(s: Screen&) -> bool {
+inline fn sel_overlaps_live(s: Screen&) -> bool {
     if !s.sel_active { return false; }
     if s.alt_screen { return true; }
     guard resolve_sel_bounds(s) else { return false; }
@@ -2582,7 +2709,7 @@ fn invalidate_sel_if_live_cell_changed(s: Screen&, live_row: i32, col: i32, new_
     if abs_r < s.sel_cache_y0 || abs_r > s.sel_cache_y1 { return; }
     if !is_abs_cell_selected(s, abs_r, col) { return; }
     let pr = phys_row(s, live_row);
-    let old_cell = s.cells[(pr as i64) * s.cols + col];
+    let old_cell = pc_unpack(s.cells[(pr as i64) * s.cols + col]);
     let old_cp = if old_cell.cp == 0 { 0x20 } else { old_cell.cp };
     let eff_new = if new_cp == 0 { 0x20 } else { new_cp };
     if old_cell.flags == CELL_WIDE_CONT || eff_new != old_cp {
@@ -2604,8 +2731,9 @@ fn invalidate_sel_if_live_range_dirty(s: Screen&, live_row: i32, c0: i32, c1: i3
     let base = (pr as i64) * s.cols;
     for c in start_c..(end_c + 1) {
         if is_abs_cell_selected(s, abs_r, c) {
-            let cell = s.cells[base + c];
-            if (cell.cp != 0 && cell.cp != 0x20) || cell.flags == CELL_WIDE_CONT {
+            let pcell = s.cells[base + c];
+            let cell = pc_unpack(pcell);
+            if (cell.cp != 0 && cell.cp != 0x20) || pc_flags(pcell) == CELL_WIDE_CONT {
                 s.sel_active = false;
                 s.sel_cache_valid = false;
                 mark_all_dirty(s);

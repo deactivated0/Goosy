@@ -247,7 +247,7 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
 
         var col: i32 = 0;
         while col < s.cols {
-            let cell = if is_live { s.cells[row_base + col] } else { screen::visible_cell(s, col, row) };
+            let cell = if is_live { screen::pc_unpack(s.cells[row_base + col]) } else { screen::visible_cell(s, col, row) };
             var bg = cell.bg;
             if (cell.attrs & screen::ATTR_INVERSE) != 0 { bg = cell.fg; }
             if (cell.attrs & screen::ATTR_HIDDEN) != 0  { bg = cell.bg; }
@@ -256,7 +256,7 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
             let start_col = col;
             col += 1;
             while col < s.cols {
-                let next_cell = if is_live { s.cells[row_base + col] } else { screen::visible_cell(s, col, row) };
+                let next_cell = if is_live { screen::pc_unpack(s.cells[row_base + col]) } else { screen::visible_cell(s, col, row) };
                 var next_bg = next_cell.bg;
                 if (next_cell.attrs & screen::ATTR_INVERSE) != 0 { next_bg = next_cell.fg; }
                 if (next_cell.attrs & screen::ATTR_HIDDEN) != 0  { next_bg = next_cell.bg; }
@@ -281,7 +281,7 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
         let phys_r = if is_live { screen::phys_row(s, row) } else { 0 };
         let row_base = (phys_r as i64) * s.cols;
         for col in 0..s.cols {
-            let cell = if is_live { s.cells[row_base + col] } else { screen::visible_cell(s, col, row) };
+            let cell = if is_live { screen::pc_unpack(s.cells[row_base + col]) } else { screen::visible_cell(s, col, row) };
             if cell.flags == screen::CELL_WIDE_CONT { continue; }
 
             var fg = cell.fg;
