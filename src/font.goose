@@ -6,6 +6,7 @@ namespace font;
 import src.sys;
 import src.posix;
 import src.fc;
+import src.hb;
 
 extern "freetype" {
     fn FT_Init_FreeType(lib: u64&) -> i32;
@@ -17,20 +18,6 @@ extern "freetype" {
     fn FT_Get_Char_Index(face: u64, cp: u64) -> u32;
     fn FT_Load_Glyph(face: u64, gid: u32, flags: i32) -> i32;
     fn FT_Load_Char(face: u64, ch: u64, flags: i32) -> i32;
-}
-
-extern "harfbuzz" {
-    fn hb_buffer_create() -> u64;
-    fn hb_buffer_destroy(buf: u64);
-    fn hb_buffer_add_codepoints(buf: u64, cps: u64, len: i32, off: u32, item_len: i32);
-    fn hb_buffer_guess_segment_properties(buf: u64);
-    fn hb_buffer_set_direction(buf: u64, dir: i32);
-    fn hb_buffer_set_script(buf: u64, script: u32);
-    fn hb_shape(font: u64, buf: u64, features: u64, num: u32);
-    fn hb_buffer_get_glyph_infos(buf: u64, count: u32&) -> u64;
-    fn hb_ft_font_create_referenced(face: u64) -> u64;
-    fn hb_ft_font_changed(font: u64);
-    fn hb_font_destroy(font: u64);
 }
 
 extern "libc.so.6" {
@@ -338,7 +325,6 @@ fn init(family: const u8[:], size_pt: i32, dpi: i32, line_spacing_px: i32) -> i3
     }
     if g_face == 0 { return -1; }
     update_metrics();
-    g_hb = hb_ft_font_create_referenced(g_face);
     g_gen += 1;
     if g_fc_init { drop_fontconfig_cache(); }
     return 0;
@@ -362,7 +348,7 @@ fn resize(size_pt: i32, dpi: i32) -> i32 {
         apply_size(f, g_size_pt, g_dpi, g_cell_h);
         i += 1;
     }
-    if g_hb != 0 { hb_ft_font_changed(g_hb); }
+    if g_hb != 0 { hb::ft_font_changed(g_hb); }
     clear_cache();
     g_gen += 1;
     return 0;
@@ -698,27 +684,40 @@ fn get_glyph(cp: u32, style_flags: u8) -> u64 {
 }
 
 fn shape_ligature(cps: const u32[:], style_flags: u8) -> u64 {
-    if g_hb == 0 || cps.len < 2 || cps.len > 4 || g_lig == 0 { return 0; }
+    if cps.len < 2 || cps.len > 4 || g_lig == 0 { return 0; }
+    if g_hb == 0 {
+        if g_face == 0 { return 0; }
+        g_hb = hb::ft_font_create_referenced(g_face);
+        if g_hb == 0 { return 0; }
+    }
     if (style_flags & 1) != 0 { ensure_bold(); }
     if (style_flags & 2) != 0 { ensure_ital(); }
     var face = g_face;
     if (style_flags & 1) != 0 && g_face_bold != 0 { face = g_face_bold; }
     else if (style_flags & 2) != 0 && g_face_ital != 0 { face = g_face_ital; }
-    let buf = hb_buffer_create();
+    let buf = hb::buffer_create();
     if buf == 0 { return 0; }
-    hb_buffer_add_codepoints(buf, cps[0], cps.len as i32, 0, cps.len as i32);
+    let cp_ptr = calloc(1, (cps.len as u64) * 4);
+    if cp_ptr == 0 { hb::buffer_destroy(buf); return 0; }
+    var ci: i64 = 0;
+    while ci < cps.len { sys::wr_u32(cp_ptr, ci * 4, cps[ci]); ci += 1; }
+    hb::buffer_add_codepoints(buf, cp_ptr, cps.len as i32, 0, cps.len as i32);
+    free(cp_ptr);
     if is_rtl(cps[0]) != 0 {
-        hb_buffer_set_direction(buf, HB_DIRECTION_RTL);
-        hb_buffer_set_script(buf, HB_SCRIPT_ARABIC);
+        hb::buffer_set_direction(buf, HB_DIRECTION_RTL);
+        hb::buffer_set_script(buf, HB_SCRIPT_ARABIC);
     } else {
-        hb_buffer_guess_segment_properties(buf);
+        hb::buffer_guess_segment_properties(buf);
     }
-    hb_shape(g_hb, buf, 0, 0);
-    var count: u32 = 0;
-    let infos = hb_buffer_get_glyph_infos(buf, count);
+    hb::shape(g_hb, buf, 0, 0);
+    let count_ptr = calloc(1, 4);
+    if count_ptr == 0 { hb::buffer_destroy(buf); return 0; }
+    let infos = hb::buffer_get_glyph_infos(buf, count_ptr);
+    let count = sys::rd_u32(count_ptr, 0);
+    free(count_ptr);
     if count < cps.len as u32 && count > 0 && infos != 0 {
         let gid = sys::rd_u32(infos, 0);
-        hb_buffer_destroy(buf);
+        hb::buffer_destroy(buf);
         if FT_Load_Glyph(face, gid, FT_LOAD_RENDER) == 0 {
             let slot = sys::rd_u64(face, 152);
             if slot == 0 { return 0; }
@@ -754,7 +753,7 @@ fn shape_ligature(cps: const u32[:], style_flags: u8) -> u64 {
         }
         return 0;
     }
-    hb_buffer_destroy(buf);
+    hb::buffer_destroy(buf);
     return 0;
 }
 
@@ -767,7 +766,7 @@ fn close() {
         i += 1;
     }
     g_fb_count = 0;
-    if g_hb != 0 { hb_font_destroy(g_hb); g_hb = 0; }
+    if g_hb != 0 { hb::font_destroy(g_hb); g_hb = 0; }
     if g_face_ui != 0 { let _ = FT_Done_Face(g_face_ui); g_face_ui = 0; }
     if g_face_emoji != 0 { let _ = FT_Done_Face(g_face_emoji); g_face_emoji = 0; }
     if g_face_ital != 0 { let _ = FT_Done_Face(g_face_ital); g_face_ital = 0; }

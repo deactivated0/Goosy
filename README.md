@@ -11,11 +11,11 @@
   <a href="https://github.com/aardappel/goose"><img src="https://img.shields.io/badge/Language-Goose-orange.svg?style=flat-square" alt="Goose Language"></a>
   <img src="https://img.shields.io/badge/C-0%25%20handwritten-success.svg?style=flat-square" alt="100% Pure Goose">
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Wayland-informational.svg?style=flat-square" alt="Wayland Platform">
-  <img src="https://img.shields.io/badge/Binary%20Size-~514%20KB-success.svg?style=flat-square" alt="Binary Size ~514 KB">
-  <img src="https://img.shields.io/badge/Cold%20Start-5.1%20ms-success.svg?style=flat-square" alt="Cold Start 5.1 ms">
+  <img src="https://img.shields.io/badge/Binary%20Size-~378%20KB-success.svg?style=flat-square" alt="Binary Size ~378 KB">
+  <img src="https://img.shields.io/badge/Cold%20Start-5.56%20ms-success.svg?style=flat-square" alt="Cold Start 5.56 ms">
   <img src="https://img.shields.io/badge/Idle%20CPU-0.0%25%20(0%20ticks)-success.svg?style=flat-square" alt="Zero Idle CPU">
-  <img src="https://img.shields.io/badge/Idle%20RSS-11.4%20MB-success.svg?style=flat-square" alt="Idle RSS 11.4 MB">
-  <img src="https://img.shields.io/badge/Throughput-73%20MB%2Fs-success.svg?style=flat-square" alt="Throughput 73 MB/s">
+  <img src="https://img.shields.io/badge/Idle%20RSS-10.8%20MB-success.svg?style=flat-square" alt="Idle RSS 10.8 MB">
+  <img src="https://img.shields.io/badge/Throughput-95%20MB%2Fs-success.svg?style=flat-square" alt="Throughput 95 MB/s">
 </p>
 
 <p align="center">
@@ -56,8 +56,8 @@ Engineered entirely in the [Goose programming language](https://aardappel.github
 
 ## Why Goosy?
 
-- ⚡ **Blazing Startup (31–63 ms) & Microscopic Footprint**: Standalone ~390 KB binary. Consumes only 18.6–32 MB steady idle RSS on Pixman (42 MB on Vulkan). Zero Electron, zero Chromium, zero GTK/Qt heavy runtime dependencies.
-- 🚀 **Extreme Stream Throughput (73 MB/s)**: Pure Goose parser and O(1) circular scrollback; exceeds the 65 MB/s plain-throughput target.
+- ⚡ **Fast Startup (~5–6 ms) & Compact Footprint**: Standalone 378 KiB binary (`387,200` bytes). Consumes ~10.8 MB steady idle RSS. Zero Electron, zero Chromium, zero GTK/Qt heavy runtime dependencies.
+- 🚀 **High Stream Throughput (95 MB/s median)**: Pure Goose parser and O(1) circular scrollback (10-run interleaved engine benchmark; 90–102 MB/s at heavy load, 119–142 MB/s at lighter load).
 - 🎨 **Three Functional Rendering Backends**:
   - **Vulkan**: Hardware GPU rendering via `VK_KHR_wayland_surface` with embedded SPIR-V shader bytecode.
   - **OpenGL**: Hardware GPU rendering via EGL and OpenGL ES 2.0+ & `wayland-egl`.
@@ -86,7 +86,7 @@ Merged results from the current Goosy 2.0 run and the saved historical 0.2 matri
 
 | Terminal Emulator | Backend | Binary Size | Cold Startup | Steady Idle RSS | Idle PSS | Idle CPU (2 s) | Throughput |
 |:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Goosy 2.0 (pure Goose)** | Pixman FFI | 514 KB | **5.1 ms**¹ | **11.4 MB** | **4.76 MB** | **0 ticks (0%)** | **73 MB/s**² |
+| **Goosy 2.0 (pure Goose, optimized)** | Pure Goose / shm | **378 KiB** | **5.56 ms**¹ | **~10.8 MB** | **~4.3 MB** | **0 ticks (0%)** | **95 MB/s**² |
 | Goosy 0.2 (Pixman) | C99 + Pixman | 0.39 MB | 31.7 ms | 32.2 MB (18.6 quiet) | 21.4 MB | 0 ticks | 55.6 MB/s³ |
 | Goosy 0.2 (OpenGL) | C99 + EGL/GLES | 0.39 MB | 113.8 ms | 81.1 MB | 67.1 MB | 0 ticks | 56.8 MB/s³ |
 | Goosy 0.2 (Vulkan) | C99 + Vulkan | 0.39 MB | 63.7 ms | 42.1 MB | 27.5 MB | 0 ticks | 52.1 MB/s³ |
@@ -95,17 +95,17 @@ Merged results from the current Goosy 2.0 run and the saved historical 0.2 matri
 | Kitty | Python + C + OpenGL | 0.10 MB* | 314.2 ms | 124.7 MB | 104.7 MB | 0 ticks | 80.1 MB/s³ |
 | Konsole | C++ / Qt6 | 0.05 MB* | 289.3 ms | 100.1 MB | 69.7 MB | 0 ticks | 27.0 MB/s³ |
 
-¹ Goosy 2.0 startup is strace time from `execve` to the first Wayland `sendmsg`. Rows marked ³ use the historical median of 5 cold runs spawning `true`, so the startup numbers use different methods.
-² Goosy 2.0 throughput is the 5 MB in-repo engine benchmark (observed range 73–89 MB/s under host load). Rows marked ³ use 10 MB verified end-to-end streaming with `\033[c` drain synchronization.
+¹ Goosy 2.0 startup is strace time from `execve` to the first Wayland `sendmsg` (30-run median at load average ~12; p95 7.92 ms; isolated runs ~5.0 ms). Rows marked ³ use the historical median of 5 cold runs spawning `true`, so the startup numbers use different methods.
+² Goosy 2.0 throughput is the 5 MB in-repo engine benchmark (10-run interleaved median 95 MB/s, 90–102 MB/s at heavy load and 119–142 MB/s at lighter load). Rows marked ³ use 10 MB verified end-to-end streaming with `\033[c` drain synchronization.
 \* Kitty and Konsole binary sizes are launcher stubs; their runtime libraries are much larger.
 
-Goosy 2.0 meets all targets: idle RSS ≤ 15 MB, cold startup ≤ 25 ms, idle CPU 0%, plain throughput ≥ 65 MB/s, scrollback ≥ 550,000 lines/s. SGR throughput is 54 MB/s (range 53–66 MB/s) after replacing the C fast path with pure Goose.
+Optimization pass results: binary 387,200 B (≤400 KB target met), idle CPU 0 ticks/5 s with no idle wakeups, plain 95 MB/s median (linefeed/scrollback copy bound), SGR 88 MB/s median (6.0 MB actual payload per 5 MB label), scrollback 1.70M lines/s. Startup (~5.6 ms strace median), idle RSS (~10.8 MB) and idle PSS (~4.3 MB) targets are not met; full before/after table, methods and bottlenecks are in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
 
 ### Microbenchmarks
 
-- 📜 **O(1) Circular Scrollback**: **1,600,000 lines/s** (50,000 line scrollback operations in ~31 ms).
-- ⚡ **Plain ASCII Streaming**: **73 MB/s** (5 MB sequential parsing).
-- 🎨 **SGR Truecolor Streaming**: **54 MB/s** (5 MB 24-bit truecolor text).
+- 📜 **O(1) Circular Scrollback**: **1.70M lines/s** (50,000 line scrollback operations; 1.32M–2.00M observed).
+- ⚡ **Plain ASCII Streaming**: **95 MB/s** median (90–102 MB/s; 5 MB sequential parsing).
+- 🎨 **SGR Truecolor Streaming**: **88 MB/s** median (86–94 MB/s; 6.0 MB actual payload per 5 MB label).
 - 🖼️ **Software Rendering**: direct Pixman FFI from Goose with damage-rectangle union.
 
 ---

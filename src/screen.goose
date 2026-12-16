@@ -46,6 +46,25 @@ struct Cell {
     link_id: u32 = 0,
 }
 
+extern "libc.so.6" {
+    fn screen_memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
+    fn screen_memmove(dst: u64, src: u64, n: u64) -> u64 = "memmove";
+    fn screen_memchr(s: const Cell &, ch: i32, n: u64) -> u64 = "memchr";
+}
+
+let CELL_BYTES: u64 = 29;
+
+var g_fill_row: Cell[>..] = [];
+var g_fill_ptr: u64 = 0;
+var g_fill_fg: u32 = 0xFFFFFFFF;
+var g_fill_bg: u32 = 0xFFFFFFFF;
+
+inline fn cell_ptr_at(cells: Cell[:], idx: i64) -> u64 {
+    if idx < 0 || idx >= cells.len { return 0; }
+    let b = (cells[idx].cp & 0xFF) as i32;
+    return screen_memchr(cells[idx], b, 1);
+}
+
 struct SavedSel {
     active: bool = false,
     mode: i32 = 0,
@@ -95,6 +114,7 @@ root struct Screen {
     cur_ul_style: u8 = 0,
     cur_ul_color: u32 = 0,
     cur_link_id: u32 = 0,
+    has_wide_cells: bool = false,
     default_fg: u32 = 0xEAEAEA,
     default_bg: u32 = 0x000000,
 
@@ -259,7 +279,7 @@ fn screen_scroll_up(cells: Cell[:], cols: i32, top: i32, bottom: i32, count: i32
     }
 }
 
-fn screen_push_scrollback(sb_cells: Cell[:], sb_cols: i32, dst_line: i32,
+inline fn screen_push_scrollback(sb_cells: Cell[:], sb_cols: i32, dst_line: i32,
                           cells: Cell[:], cols: i32, row: i32,
                           sb_prompt: u8[:], sb_wrapped: u8[:],
                           prompt_rows: const u8[:], wrapped_rows: const u8[:]) {
@@ -270,6 +290,14 @@ fn screen_push_scrollback(sb_cells: Cell[:], sb_cols: i32, dst_line: i32,
     if src_base < 0 || src_base + cols > cells.len { return; }
     let copy_cols = if cols < sb_cols { cols } else { sb_cols };
     var c: i32 = 0;
+    if copy_cols >= 8 {
+        let sp = cell_ptr_at(cells, src_base);
+        let dp = cell_ptr_at(sb_cells, dst_base);
+        if sp != 0 && dp != 0 {
+            screen_memcpy(dp, sp, (copy_cols as u64) * CELL_BYTES);
+            c = copy_cols;
+        }
+    }
     while c < copy_cols { sb_cells[dst_base + c] = cells[src_base + c]; c += 1; }
     while c < sb_cols {
         sb_cells[dst_base + c] = Cell { cp: 0x20, combining: 0, fg: 0, bg: 0, attrs: 0, width: 1, flags: 0, ul_style: 0, ul_color: 0, link_id: 0 };
@@ -282,12 +310,49 @@ fn screen_push_scrollback(sb_cells: Cell[:], sb_cols: i32, dst_line: i32,
 fn cells_copy(dst: Cell[:], dst_offset: i64, src: Cell[:], src_offset: i64, count: i64) {
     if count <= 0 || dst_offset < 0 || src_offset < 0 { return; }
     if dst_offset + count > dst.len || src_offset + count > src.len { return; }
+    if count >= 8 {
+        let sp = cell_ptr_at(src, src_offset);
+        let dp = cell_ptr_at(dst, dst_offset);
+        if sp != 0 && dp != 0 {
+            screen_memcpy(dp, sp, (count as u64) * CELL_BYTES);
+            return;
+        }
+    }
     var i: i64 = 0;
     while i < count { dst[dst_offset + i] = src[src_offset + i]; i += 1; }
 }
 
-fn cells_fill(cells: Cell[:], start_idx: i64, count: i64, fg: u32, bg: u32) {
+inline fn cells_fill(cells: Cell[:], start_idx: i64, count: i64, fg: u32, bg: u32) {
     if count <= 0 || start_idx < 0 || start_idx + count > cells.len { return; }
+    if count >= 8 {
+        var tlen = count;
+        if tlen > 512 { tlen = 512; }
+        if g_fill_fg != fg || g_fill_bg != bg {
+            g_fill_row.clear();
+            g_fill_fg = fg;
+            g_fill_bg = bg;
+            g_fill_ptr = 0;
+        }
+        if g_fill_row.len < tlen {
+            let blank = blank_cell_fb(fg, bg);
+            while g_fill_row.len < tlen { g_fill_row.push(blank); }
+            g_fill_ptr = cell_ptr_at(g_fill_row[..], 0);
+        }
+        if g_fill_ptr != 0 {
+            var off = start_idx;
+            var rem = count;
+            while rem > 0 {
+                var n = rem;
+                if n > tlen { n = tlen; }
+                let dp = cell_ptr_at(cells, off);
+                if dp == 0 { break; }
+                screen_memcpy(dp, g_fill_ptr, (n as u64) * CELL_BYTES);
+                off += n;
+                rem -= n;
+            }
+            if rem <= 0 { return; }
+        }
+    }
     let blank = blank_cell_fb(fg, bg);
     var i: i64 = 0;
     while i < count { cells[start_idx + i] = blank; i += 1; }
@@ -342,7 +407,7 @@ fn pop_kitty_keyboard(s: Screen&, count: i32) {
     }
 }
 
-fn phys_row(s: Screen&, r: i32) -> i32 {
+inline fn phys_row(s: Screen&, r: i32) -> i32 {
     if s.rows <= 0 { return 0; }
     let pr = (s.grid_offset + r) % s.rows;
     return if pr < 0 { pr + s.rows } else { pr };
@@ -362,7 +427,7 @@ fn normalize_grid(s: Screen&) {
     s.grid_offset = 0;
 }
 
-fn blank_cell(s: Screen&) -> Cell {
+inline fn blank_cell(s: Screen&) -> Cell {
     return Cell {
         cp: 0x20, combining: 0, fg: s.default_fg, bg: s.default_bg,
         attrs: 0, width: 1, flags: 0,
@@ -370,7 +435,7 @@ fn blank_cell(s: Screen&) -> Cell {
     };
 }
 
-fn erase_cell(s: Screen&) -> Cell {
+inline fn erase_cell(s: Screen&) -> Cell {
     return Cell {
         cp: 0x20, combining: 0, fg: s.cur_fg, bg: s.cur_bg,
         attrs: 0, width: 1, flags: 0,
@@ -378,14 +443,14 @@ fn erase_cell(s: Screen&) -> Cell {
     };
 }
 
-fn mark_row_dirty(s: Screen&, row: i32) {
+inline fn mark_row_dirty(s: Screen&, row: i32) {
     s.sel_cache_valid = false;
     if row >= 0 && row < s.rows && row < s.dirty_rows.len {
         s.dirty_rows[row] = 2;
     }
 }
 
-fn mark_live_row_dirty(s: Screen&, live_row: i32) {
+inline fn mark_live_row_dirty(s: Screen&, live_row: i32) {
     let vis_r = if s.alt_screen || s.view_offset == 0 { live_row } else { live_row + s.view_offset };
     mark_row_dirty(s, vis_r);
 }
@@ -433,6 +498,7 @@ fn init(s: Screen&, cols: i32, rows: i32, fg: u32, bg: u32, sb_lines: i32, curso
     s.default_fg = fg; s.default_bg = bg;
     s.cur_fg = fg; s.cur_bg = bg; s.cur_attrs = 0;
     s.cur_ul_style = 0; s.cur_ul_color = 0; s.cur_link_id = 0;
+    s.has_wide_cells = false;
     s.cursor_style = cursor_style;
     s.cursor_visible = true;
     s.alt_screen = false;
@@ -665,7 +731,7 @@ fn sel_abs_y1(s: Screen&) -> i32 {
     return abs_for_line_id(s, s.sel_id1);
 }
 
-fn invalidate_sel_if_missing(s: Screen&) {
+inline fn invalidate_sel_if_missing(s: Screen&) {
     if !s.sel_active { return; }
     s.sel_cache_valid = false;
     let r0 = abs_for_line_id(s, s.sel_id0);
@@ -680,7 +746,7 @@ fn invalidate_sel_if_missing(s: Screen&) {
     }
 }
 
-fn on_sb_lines_dropped(s: Screen&, count: i32) {
+inline fn on_sb_lines_dropped(s: Screen&, count: i32) {
     if count <= 0 { return; }
     s.sb_dropped += count;
     ffi::image_scroll(count);
@@ -739,7 +805,7 @@ fn push_scrollback_row(s: Screen&, row: i32) {
                            s.prompt_rows[..], s.wrapped_rows[..]);
 }
 
-fn scroll_up(s: Screen&, top: i32, bottom: i32, n: i32) {
+inline fn scroll_up(s: Screen&, top: i32, bottom: i32, n: i32) {
     if n <= 0 || top < 0 || bottom >= s.rows || top > bottom { return; }
     let count = if n > (bottom - top + 1) { bottom - top + 1 } else { n };
 
@@ -855,7 +921,7 @@ fn scroll_down(s: Screen&, top: i32, bottom: i32, n: i32) {
     invalidate_sel_if_missing(s);
 }
 
-fn linefeed(s: Screen&) {
+inline fn linefeed(s: Screen&) {
     s.wrap_pending = false;
     if s.cy == s.scroll_bottom {
         scroll_up(s, s.scroll_top, s.scroll_bottom, 1);
@@ -931,6 +997,7 @@ fn put_codepoint(s: Screen&, cp: u32) {
         clean_wide_boundary(s, base, s.cx + 1);
     }
     let idx = base + s.cx;
+    if w == 2 { s.has_wide_cells = true; }
     s.cells[idx] = Cell {
         cp: cp, combining: 0, fg: s.cur_fg, bg: s.cur_bg,
         attrs: s.cur_attrs, width: w as! u8, flags: 0,

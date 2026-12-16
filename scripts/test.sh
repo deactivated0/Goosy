@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
-CCW="$ROOT_DIR/scripts/cc-wrapper.sh"
+CCW="scripts/cc-wrapper.sh"
 
 echo "=== 1. Pure Goose engine and compatibility tests ==="
 goose build --cc "$CCW" -o /tmp/goosy_test_engine tests/test_goosy.goose

@@ -694,50 +694,36 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
         // Fast-path: printable ASCII, CR and LF in the ground state.
         if p.state == ST_GROUND && p.utf8_dec.expected == 0 && !screen::sel_overlaps_live(s) {
             let start_i = i;
+            let cols = s.cols;
+            let autowrap = s.autowrap;
+            let has_wide = s.has_wide_cells;
+            var cell_tmpl = screen::Cell {
+                cp: 0x20, combining: 0, fg: s.cur_fg, bg: s.cur_bg,
+                attrs: s.cur_attrs, width: 1, flags: 0,
+                ul_style: s.cur_ul_style, ul_color: s.cur_ul_color, link_id: s.cur_link_id,
+            };
+            var cx = s.cx;
+            var wrap = s.wrap_pending;
+            var last_ch = p.last_char;
             var cur_live = s.cy;
             var cur_pr = screen::phys_row(s, s.cy);
-            var cur_base = (cur_pr as i64) * s.cols;
+            var cur_base = (cur_pr as i64) * cols;
             var row_marked = false;
             while i < n {
                 let b = data[i];
-                if b == 0x0D {
-                    s.cx = 0;
-                    s.wrap_pending = false;
-                    i += 1;
-                    continue;
-                }
-                if b == 0x0A {
-                    screen::linefeed(s);
-                    i += 1;
-                    cur_live = s.cy;
-                    cur_pr = screen::phys_row(s, s.cy);
-                    cur_base = (cur_pr as i64) * s.cols;
-                    row_marked = false;
-                    continue;
-                }
                 if b >= 0x20 && b < 0x7F {
-                    if s.wrap_pending {
-                        s.wrap_pending = false;
-                        if s.autowrap {
+                    if wrap {
+                        wrap = false;
+                        if autowrap {
                             if cur_pr >= 0 && cur_pr < s.wrapped_rows.len { s.wrapped_rows[cur_pr] = 1; }
-                            s.cx = 0;
+                            cx = 0;
                             screen::linefeed(s);
                             cur_live = s.cy;
                             cur_pr = screen::phys_row(s, s.cy);
-                            cur_base = (cur_pr as i64) * s.cols;
+                            cur_base = (cur_pr as i64) * cols;
                             row_marked = false;
                         }
                     }
-                    let idx = cur_base + s.cx;
-                    let old_cell = s.cells[idx];
-                    if old_cell.flags != 0 || old_cell.width == 2 {
-                        screen::clean_wide_boundary(s, cur_base, s.cx);
-                    }
-                    s.cells[idx] = screen::Cell {
-                        cp: b as u32, combining: 0, fg: s.cur_fg, bg: s.cur_bg,
-                        attrs: s.cur_attrs, width: 1, flags: 0,
-                        ul_style: s.cur_ul_style, ul_color: s.cur_ul_color, link_id: s.cur_link_id,
-                    };
                     if !row_marked {
                         let vis_r = if s.alt_screen || s.view_offset == 0 { s.cy } else { s.cy + s.view_offset };
                         if vis_r >= 0 && vis_r < s.rows && vis_r < s.dirty_rows.len {
@@ -746,19 +732,106 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                         }
                         row_marked = true;
                     }
-                    p.last_char = b as u32;
-                    if s.cx + 1 >= s.cols {
-                        s.cx = s.cols - 1;
-                        if s.autowrap { s.wrap_pending = true; }
-                    } else {
-                        s.cx += 1;
+                    var run = n - i;
+                    let room = cols - cx;
+                    if run > room { run = room; }
+                    var k: i64 = 0;
+                    while k < run {
+                        let c = data[i + k];
+                        if c < 0x20 || c >= 0x7F { break; }
+                        let idx = cur_base + cx + k;
+                        if has_wide {
+                            let old_cell = s.cells[idx];
+                            if old_cell.flags != 0 || old_cell.width == 2 {
+                                screen::clean_wide_boundary(s, cur_base, cx + (k as i32));
+                            }
+                        }
+                        cell_tmpl.cp = c as u32;
+                        s.cells[idx] = cell_tmpl;
+                        last_ch = c as u32;
+                        k += 1;
                     }
+                    i += k;
+                    cx += k as i32;
+                    if cx >= cols {
+                        cx = cols - 1;
+                        if autowrap { wrap = true; }
+                    }
+                    continue;
+                }
+                if b == 0x0D {
+                    cx = 0;
+                    wrap = false;
                     i += 1;
+                    continue;
+                }
+                if b == 0x0A {
+                    screen::linefeed(s);
+                    wrap = false;
+                    i += 1;
+                    cur_live = s.cy;
+                    cur_pr = screen::phys_row(s, s.cy);
+                    cur_base = (cur_pr as i64) * cols;
+                    row_marked = false;
                     continue;
                 }
                 break;
             }
+            s.cx = cx;
+            s.wrap_pending = wrap;
+            p.last_char = last_ch;
             if i > start_i { continue; }
+        }
+
+        // Fast-path for simple SGR CSI sequences: ESC [ digits/;/: m
+        if p.state == ST_GROUND && p.utf8_dec.expected == 0 && data[i] == 0x1B &&
+           i + 1 < n && data[i + 1] == '[' {
+            var j = i + 2;
+            var cnt: i32 = 0;
+            var cur: i32 = 0;
+            var hp = false;
+            var nsub = false;
+            var ok = false;
+            while j < n {
+                let ch = data[j];
+                if ch >= '0' && ch <= '9' {
+                    hp = true;
+                    if cur < 100000 { cur = cur * 10 + (ch - '0') as i32; }
+                    j += 1;
+                } else if ch == ';' || ch == ':' {
+                    if cnt < MAX_PARAMS {
+                        p.params[cnt] = cur;
+                        p.is_subparam[cnt] = nsub;
+                        cnt += 1;
+                    }
+                    cur = 0;
+                    hp = false;
+                    nsub = (ch == ':');
+                    j += 1;
+                } else if ch == 'm' {
+                    if hp && cnt < MAX_PARAMS {
+                        p.params[cnt] = cur;
+                        p.is_subparam[cnt] = nsub;
+                        cnt += 1;
+                    }
+                    p.param_count = cnt;
+                    p.cur_param = 0;
+                    p.has_param = false;
+                    p.next_is_sub = false;
+                    p.private_prefix = 0;
+                    p.intermediate = 0;
+                    apply_sgr(p, s, pal);
+                    j += 1;
+                    ok = true;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if ok {
+                i = j;
+                continue;
+            }
         }
 
         // Fast-path for CRLF (\r\n) and LF (\n) in ST_GROUND

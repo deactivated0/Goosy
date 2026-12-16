@@ -34,12 +34,14 @@ labwc, 1024×640 window):
 
 | Metric | Target | Result |
 |:---|---:|---:|
-| Idle RSS | ≤ 15 MB | **11.4 MB** |
-| Cold startup (exec → first Wayland request) | ≤ 25 ms | **5.1 ms** |
-| Idle CPU | 0% | **0 ticks / 2 s** |
-| Plain throughput | ≥ 65 MB/s | **73 MB/s** |
-| SGR throughput | — | **54 MB/s** |
-| Scrollback | ≥ 550,000 lines/s | **1,600,000 lines/s** |
+| Binary size | ≤ 400 KB | **387,200 B** (378 KiB) |
+| Idle RSS | ≤ 7 MB | **~10.8 MB** (not met) |
+| Idle PSS | ≤ 3 MB | **~4.3 MB** (not met) |
+| Cold startup (exec → first Wayland request) | ≤ 2 ms | **5.56 ms median**, p95 7.92 ms (30 strace runs; not met) |
+| Idle CPU | 0% | **0 ticks / 5 s, 0 wakeups** |
+| Plain throughput | ≥ 200 MB/s | **95 MB/s median** (90–102 heavy load; 119–142 light) |
+| SGR throughput | ≥ 200 MB/s | **88 MB/s median** (86–94 heavy load; 90–125 light; 6.0 MB actual payload) |
+| Scrollback | — | **1.70M lines/s** (1.32M–2.00M) |
 
 ## Tests
 
@@ -62,6 +64,12 @@ truecolor/Unicode rendering, and capture screenshots via `scripts/generate_scree
   `--renderer=opengl` fall back to the pure Goose Pixman renderer. This is the main
   remaining gap against the original port list.
 - **LTO/PGO**: an LTO link fails with undefined `gs_abort`/`gs_idxfail` from the Goose
-  runtime; PGO is not wired into the build. `-O3 -march=native -fno-plt` is enabled.
-- **SGR throughput** (54 MB/s) is lower than the old C fast path because the hot loop is
-  now pure Goose; plain throughput and scrollback exceed targets.
+  runtime; PGO was evaluated and not retained (no reliable gain at `-Os`). The wrapper
+  now builds with `-Os` + loop/SLP vectorization, `-march=native -fno-plt`, size linker
+  flags and a stripped executable (387,200 B).
+- **Optimization pass**: parser/SGR fast paths, libc `memcpy` cell/scrollback bulk
+  operations with a cached blank-row template, lazy HarfBuzz via libffi, and inlined hot
+  screen helpers. See `CHANGELOG.md` and `BENCHMARK_REPORT.md` for measurements.
+- **Remaining targets**: startup ≤2 ms, idle RSS ≤7 MB, idle PSS ≤3 MB and throughput
+  ≥200 MB/s are not met; the dominant costs are dynamic library loading/FreeType startup,
+  the shared window buffer/shared libraries, and per-line scrollback+row clearing copies.

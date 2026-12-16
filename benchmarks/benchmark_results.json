@@ -15,6 +15,72 @@
       "scroll_lines_per_sec": 438596.0
     },
     "goosy_2_0": {
+      "plain_ascii_mbs": 95.0,
+      "sgr_truecolor_mbs": 88.0,
+      "scroll_lines_per_sec": 1699308.5,
+      "method": "benchmarks/benchmark_engine.goose, 10 interleaved runs vs baseline binary under host load average 4-12; 5 MB in-memory stream, 50k scrollback lines; SGR payload is 6.0 MB per 5 MB label",
+      "observed_ranges": {
+        "plain_ascii_mbs": [
+          90.0,
+          102.0
+        ],
+        "sgr_truecolor_mbs": [
+          86.0,
+          94.0
+        ],
+        "scroll_lines_per_sec": [
+          1315789.0,
+          2000000.0
+        ]
+      },
+      "lighter_load_observed_ranges": {
+        "plain_ascii_mbs": [
+          119.0,
+          142.0
+        ],
+        "sgr_truecolor_mbs": [
+          90.0,
+          125.0
+        ],
+        "scroll_lines_per_sec": [
+          2173913.0,
+          2941176.0
+        ]
+      }
+    },
+    "goosy_2_0_optimized": {
+      "plain_ascii_mbs_median": 95.0,
+      "plain_ascii_mbs_range": [
+        90.0,
+        102.0
+      ],
+      "sgr_truecolor_mbs_median": 88.0,
+      "sgr_truecolor_mbs_range": [
+        86.0,
+        94.0
+      ],
+      "scroll_lines_per_sec_median": 1699308.5,
+      "scroll_lines_per_sec_range": [
+        1315789.0,
+        2000000.0
+      ],
+      "method": "10 interleaved runs vs baseline binary under host load average 4-12; 5 MB in-repo engine stream; SGR payload is actually 6.0 MB per 5 MB label",
+      "lighter_load_observed_ranges": {
+        "plain_ascii_mbs": [
+          119.0,
+          142.0
+        ],
+        "sgr_truecolor_mbs": [
+          90.0,
+          125.0
+        ],
+        "scroll_lines_per_sec": [
+          2173913.0,
+          2941176.0
+        ]
+      }
+    },
+    "goosy_2_0_baseline": {
       "plain_ascii_mbs": 73.0,
       "sgr_truecolor_mbs": 54.0,
       "scroll_lines_per_sec": 1600000.0,
@@ -36,39 +102,80 @@
     }
   },
   "goosy_2_0": {
-    "version": "2.0.0",
-    "implementation": "100% pure Goose with direct system-library FFI; Pixman software backend",
-    "binary_size_mb": 0.50222,
+    "version": "2.0.0 (optimized)",
+    "implementation": "100% pure Goose with direct system-library FFI; lazy HarfBuzz FFI; pure Goose software renderer",
+    "binary_size_bytes": 387200,
+    "binary_size_mb": 0.36926,
     "startup": {
-      "cold_ms": 5.1,
-      "method": "strace execve -> first Wayland sendmsg on labwc"
+      "runs": 30,
+      "cold_ms": 5.56,
+      "p95_ms": 7.916,
+      "min_ms": 4.881,
+      "max_ms": 8.929,
+      "method": "strace execve -> first Wayland sendmsg on labwc, timeout 0.35 s per run; load average 11.92; isolated 10-run runs ~5.0 ms vs ~5.2 ms baseline"
     },
     "idle": {
-      "rss_mb": 11.4,
-      "pss_mb": 4.76,
-      "cpu_ticks": 0
+      "rss_mb": 10.8,
+      "pss_mb": 4.3,
+      "cpu_ticks": 0,
+      "rss_kb_range": [
+        10756,
+        11220
+      ],
+      "pss_kb_range": [
+        4118,
+        4552
+      ],
+      "cpu_ticks_5s_range": [
+        0,
+        0
+      ],
+      "context_switches_during_5s": 0,
+      "method": "setsid --hold, 2 s settle, /proc/PID/smaps + stat/status over 5 s"
     },
     "microbenchmarks": {
-      "plain_ascii_mbs": 73.0,
-      "sgr_truecolor_mbs": 54.0,
-      "scroll_lines_per_sec": 1600000.0,
-      "method": "benchmarks/benchmark_engine.goose, 5 MB in-memory stream, 50k scrollback lines",
+      "plain_ascii_mbs": 95.0,
+      "sgr_truecolor_mbs": 88.0,
+      "scroll_lines_per_sec": 1699308.5,
+      "method": "benchmarks/benchmark_engine.goose, 10 interleaved runs vs baseline binary under host load average 4-12; 5 MB in-memory stream, 50k scrollback lines; SGR payload is 6.0 MB per 5 MB label",
       "observed_ranges": {
         "plain_ascii_mbs": [
-          73.0,
-          89.0
+          90.0,
+          102.0
         ],
         "sgr_truecolor_mbs": [
-          53.0,
-          66.0
+          86.0,
+          94.0
         ],
         "scroll_lines_per_sec": [
-          1280000.0,
-          2173913.0
+          1315789.0,
+          2000000.0
+        ]
+      },
+      "lighter_load_observed_ranges": {
+        "plain_ascii_mbs": [
+          119.0,
+          142.0
+        ],
+        "sgr_truecolor_mbs": [
+          90.0,
+          125.0
+        ],
+        "scroll_lines_per_sec": [
+          2173913.0,
+          2941176.0
         ]
       }
     },
-    "notes": "RSS sampled after 2 s idle under load average ~6; throughput varies with host load. SGR throughput is lower than the 0.2 C fast path because the hot loop is pure Goose."
+    "targets": {
+      "startup_2ms": false,
+      "idle_rss_7mb": false,
+      "idle_pss_3mb": false,
+      "binary_400kb": true,
+      "throughput_200mbs": false,
+      "idle_cpu_zero_wakeups": true
+    },
+    "notes": "Optimized build values. Binary size meets target; startup, RSS, PSS and throughput targets are not met. Host load varied from ~4 to ~12 during measurements; ranges show observed runs. SGR benchmark label is 5 MB but payload is 6.0 MB (~106 MB/s equivalent at 88 MB/s reported). Foot/Alacritty/Kitty/Konsole are not installed."
   },
   "terminals": [
     {
@@ -323,5 +430,40 @@
         ]
       }
     }
-  ]
+  ],
+  "goosy_2_0_baseline": {
+    "version": "2.0.0",
+    "implementation": "100% pure Goose with direct system-library FFI; Pixman software backend",
+    "binary_size_mb": 0.50222,
+    "startup": {
+      "cold_ms": 5.1,
+      "method": "strace execve -> first Wayland sendmsg on labwc"
+    },
+    "idle": {
+      "rss_mb": 11.4,
+      "pss_mb": 4.76,
+      "cpu_ticks": 0
+    },
+    "microbenchmarks": {
+      "plain_ascii_mbs": 73.0,
+      "sgr_truecolor_mbs": 54.0,
+      "scroll_lines_per_sec": 1600000.0,
+      "method": "benchmarks/benchmark_engine.goose, 5 MB in-memory stream, 50k scrollback lines",
+      "observed_ranges": {
+        "plain_ascii_mbs": [
+          73.0,
+          89.0
+        ],
+        "sgr_truecolor_mbs": [
+          53.0,
+          66.0
+        ],
+        "scroll_lines_per_sec": [
+          1280000.0,
+          2173913.0
+        ]
+      }
+    },
+    "notes": "RSS sampled after 2 s idle under load average ~6; throughput varies with host load. SGR throughput is lower than the 0.2 C fast path because the hot loop is pure Goose."
+  }
 }
