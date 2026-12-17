@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.0.1 — Cursor, title bar and zoom fixes
+
+- **Cursor rendering**: load real Xcursor themes (`XCURSOR_THEME`/`XCURSOR_SIZE`) through
+  `libwayland-cursor` with scaled ARGB8888 images, correct logical hotspots and
+  `wl_surface.set_buffer_scale`; retire old cursor buffers/themes safely and keep the
+  built-in fallback. Fixes corrupted pointers over title bar controls and window edges.
+- **Title bar controls**: hit-test minimize, maximize and close buttons in logical surface
+  coordinates, give them priority over resize borders, use click coordinates directly and
+  consume releases reliably. Fixes non-working title bar buttons on labwc.
+- **Zoom rendering**: clear font caches and ligature scratch buffers, invalidate paint
+  caches, damage and geometry on font changes, and fully clear the frame before full
+  redraws. Fixes ghosting and overlapping text during rapid zoom.
+- **Fallback and input**: preserve Fontconfig glyph fallback, mouse drag/SGR-Pixels and
+  scrolled Fastfetch rendering fixes; add cursor, title bar, zoom and paint-cache tests.
+- `TERM_PROGRAM_VERSION` bumped to `2.0.1`.
+
 ## 2.0.0 — Optimization pass 2 (architecture, pure Goose)
 
 Measured on the same host (AMD Ryzen 5 3600, Artix Linux, labwc, load average ~3).

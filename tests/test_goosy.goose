@@ -10,9 +10,11 @@ import src.input;
 import src.modes;
 import src.parser;
 import src.render;
+import src.renderer;
 import src.screen;
 import src.sys;
 import src.utf8;
+import src.wayland;
 
 fn test_utf8_decoding() {
     var d = utf8::Decoder { .. };
@@ -895,9 +897,11 @@ fn test_osc_utf8_title_and_zoom_reflow() {
     parser::feed_slice(zpar, zscr, pal, "line-one-content-across-columns\r\nprompt> cursor_here");
     assert(zscr.st.cy == 1 && zscr.st.cx == 19);
 
-    // Zoom in: 80x24 -> 53x16
+    // Zoom in: 80x24 -> 53x16 must request a full two-frame redraw.
     screen::resize(zscr, 53, 16);
     assert(zscr.st.cols == 53 && zscr.st.rows == 16);
+    assert(zscr.st.full_redraw_frames == 2);
+    for r in 0..zscr.st.rows { assert(zscr.dirty_rows[r] == 2); }
     assert(zscr.st.cy >= 0 && zscr.st.cy < zscr.st.rows);
     assert(zscr.st.cx >= 0 && zscr.st.cx < zscr.st.cols);
 
@@ -1310,6 +1314,17 @@ fn test_reset_sgr_and_fastfetch_stream_continuity() {
 }
 
 fn test_color_glyph_emoji_and_premultiplied_blend() {
+    // BGRA color bitmap sampling must use a byte stride, not a pixel stride.
+    let bmp = sys::calloc(4, 8);
+    assert(bmp != 0);
+    sys::wr_u32(bmp, 0, 0x80112233);
+    sys::wr_u32(bmp, 4, 0x80445566);
+    sys::wr_u32(bmp, 8, 0x11223344);
+    sys::wr_u32(bmp, 12, 0xAACCEEFF);
+    assert(render::color_pixel(bmp, 8, 1, 1) == 0xAACCEEFF);
+    assert(render::color_pixel(bmp, 8, 0, 1) == 0x11223344);
+    sys::free(bmp);
+
     // Use the default terminal font conditions so glyph lookup is active.
     let r = font::init("JetBrains Mono", 10, 96, 0);
     assert(r == 0);
@@ -1321,6 +1336,27 @@ fn test_color_glyph_emoji_and_premultiplied_blend() {
         assert(sys::rd_u8(g, 24) == 1); // color glyph (BGRA)
         assert(sys::rd_u64(g, 32) != 0);
     }
+    // Nerd/Freebuff PUA icons resolve through Fontconfig charset fallback to
+    // an outline font (Font Awesome), not a solid Nerd Font block.
+    let pua: u32[4] = [0xF07B, 0xF06B, 0xF0EA, 0xF024B];
+    for i in 0..4 {
+        let g = font::get_glyph(pua[i], 0);
+        assert(g != 0);
+        let gw = sys::rd_i32(g, 0);
+        let gh = sys::rd_i32(g, 4);
+        let stride = sys::rd_i32(g, 8);
+        let gp = sys::rd_u64(g, 32);
+        assert(gw > 0 && gh > 0 && gp != 0);
+        var zero = 0;
+        var solid = 0;
+        let total = stride * gh;
+        var k = 0;
+        while k < total {
+            if sys::rd_u8(gp, k) == 0 { zero += 1; } else { solid += 1; }
+            k += 1;
+        }
+        assert(zero > 0 && solid > 0);
+    }
     font::close();
 
     // FreeType color bitmaps are premultiplied BGRA: over white, a 50% alpha
@@ -1330,16 +1366,126 @@ fn test_color_glyph_emoji_and_premultiplied_blend() {
     assert(render::blend_premul_pixel(0x00000000, 0xFF445566) == 0xFF445566);
 }
 
+fn test_titlebar_hit_testing() {
+    let w: i32 = 1024;
+    let th: i32 = 28;
+    assert(renderer::hit_test_title_button(-1, 10, w, th) == renderer::BTN_NONE);
+    assert(renderer::hit_test_title_button(0, -1, w, th) == renderer::BTN_NONE);
+    assert(renderer::hit_test_title_button(0, th, w, th) == renderer::BTN_NONE);
+    assert(renderer::hit_test_title_button(w, 10, w, th) == renderer::BTN_NONE);
+    assert(renderer::hit_test_title_button(0, 0, w, th) == renderer::BTN_NONE);
+    assert(renderer::hit_test_title_button(w - 3 * 38 - 1, 14, w, th) == renderer::BTN_NONE);
+    assert(renderer::hit_test_title_button(w - 3 * 38, 0, w, th) == renderer::BTN_MIN);
+    assert(renderer::hit_test_title_button(w - 3 * 38, th - 1, w, th) == renderer::BTN_MIN);
+    assert(renderer::hit_test_title_button(w - 2 * 38 - 1, 14, w, th) == renderer::BTN_MIN);
+    assert(renderer::hit_test_title_button(w - 2 * 38, 14, w, th) == renderer::BTN_MAX);
+    assert(renderer::hit_test_title_button(w - 38 - 1, 14, w, th) == renderer::BTN_MAX);
+    assert(renderer::hit_test_title_button(w - 38, 0, w, th) == renderer::BTN_CLOSE);
+    assert(renderer::hit_test_title_button(w - 1, th - 1, w, th) == renderer::BTN_CLOSE);
+    // All three controls are reachable at the logical edge regardless of DPI.
+    assert(renderer::hit_test_title_button(w - 3 * 38 + 10, 10, w, th) == renderer::BTN_MIN);
+    assert(renderer::hit_test_title_button(w - 2 * 38 + 10, 10, w, th) == renderer::BTN_MAX);
+    assert(renderer::hit_test_title_button(w - 38 + 10, 10, w, th) == renderer::BTN_CLOSE);
+}
+
+fn test_cursor_scale_and_hotspots() {
+    // Theme cursor buffers loaded at size*scale use buffer_scale and divide
+    // the buffer-pixel hotspot into surface-local coordinates.
+    assert(wl::cursor_scaled_hotspot(4, 2) == 2);
+    assert(wl::cursor_scaled_hotspot(5, 2) == 2);
+    assert(wl::cursor_scaled_hotspot(7, 1) == 7);
+    assert(wl::cursor_scaled_hotspot(9, 0) == 9);
+    assert(wl::cursor_buffer_scale_for(48, 48, 2) == 2);
+    assert(wl::cursor_buffer_scale_for(45, 45, 2) == 1);
+    assert(wl::cursor_buffer_scale_for(96, 96, 3) == 3);
+    assert(wl::cursor_buffer_scale_for(48, 48, 1) == 1);
+    // Built-in fallback hotspots stay in logical pixels at 2x scale.
+    let hx0, hy0 = wl::cursor_builtin_hotspot(0, 48, 2);
+    assert(hx0 == 11 && hy0 == 12);
+    let hx1, hy1 = wl::cursor_builtin_hotspot(1, 48, 2);
+    assert(hx1 == 2 && hy1 == 2);
+    let hx2, hy2 = wl::cursor_builtin_hotspot(2, 48, 2);
+    assert(hx2 == 8 && hy2 == 5);
+}
+
+fn test_zoom_glyph_cache_invalidation() {
+    assert(font::init("JetBrains Mono", 10, 96, 0) == 0);
+    let w10 = font::cell_width();
+    let h10 = font::cell_height();
+    let gen10 = font::generation();
+    let g10 = font::get_glyph('M', 0);
+    assert(g10 != 0);
+    let gw10 = sys::rd_i32(g10, 0);
+    let gh10 = sys::rd_i32(g10, 4);
+    assert(gw10 > 0 && gh10 > 0);
+
+    // First zoom must not return the cached 10pt embedded ASCII glyph.
+    assert(font::resize(20, 96) == 0);
+    assert(font::generation() != gen10);
+    assert(font::cell_width() > w10);
+    let g20 = font::get_glyph('M', 0);
+    assert(g20 != 0);
+    assert(sys::rd_i32(g20, 0) > gw10 || sys::rd_i32(g20, 4) > gh10);
+
+    // Rapid zoom must keep metrics and raster sizes consistent for every step.
+    let sizes: i32[8] = [6, 9, 12, 18, 24, 14, 10, 32];
+    var prev_gen = font::generation();
+    for i in 0..8 {
+        assert(font::resize(sizes[i], 96) == 0);
+        assert(font::generation() != prev_gen);
+        prev_gen = font::generation();
+        assert(font::cell_width() > 0 && font::cell_height() > 0);
+        let g = font::get_glyph('M', 0);
+        assert(g != 0);
+        assert(sys::rd_i32(g, 0) > 0 && sys::rd_i32(g, 4) > 0);
+    }
+
+    // Return to the original size: embedded metrics and glyph must match exactly.
+    assert(font::resize(10, 96) == 0);
+    assert(font::cell_width() == w10 && font::cell_height() == h10);
+    let gb = font::get_glyph('M', 0);
+    assert(gb != 0);
+    assert(sys::rd_i32(gb, 0) == gw10 && sys::rd_i32(gb, 4) == gh10);
+    font::close();
+}
+
+fn test_render_paint_cache_invalidation() {
+    renderer::paint_prepare(80, 24, 8, 16, 1);
+    renderer::paint_set(0, 0, 80);
+    assert(renderer::paint_get(0, 0, 80));
+    renderer::paint_prepare(80, 24, 8, 16, 1);
+    assert(renderer::paint_get(0, 0, 80));
+    // Cell metric change (zoom) must invalidate cached painted-cell bits.
+    renderer::paint_prepare(80, 24, 9, 18, 1);
+    assert(!renderer::paint_get(0, 0, 80));
+    renderer::paint_set(0, 0, 80);
+    renderer::paint_prepare(80, 24, 9, 18, 2);
+    assert(!renderer::paint_get(0, 0, 80));
+    renderer::paint_set(1, 1, 80);
+    renderer::paint_reset();
+    assert(!renderer::paint_get(1, 1, 80));
+}
+
 fn test_sgr_mouse_encoding_and_drag_codes() {
     var pal = colors::default_palette();
     var scr = screen::Screen { .. };
     screen::init(scr, 20, 5, pal.fg, pal.bg, 20, 0);
+    var par = parser::Parser { .. };
     var out: u8[>..] = [];
 
     // Application mouse mode off: no output.
     input::encode_mouse(out, scr, 0, 2, 3, true);
     assert(out.len == 0);
 
+    // DEC mouse tracking modes are independent (crossterm/ratatui send all).
+    parser::feed_slice(par, scr, pal, "\x1b[?1000h\x1b[?1002h\x1b[?1003h");
+    assert(scr.st.mouse_mode == 1003);
+    parser::feed_slice(par, scr, pal, "\x1b[?1003l");
+    assert(scr.st.mouse_mode == 1002);
+    parser::feed_slice(par, scr, pal, "\x1b[?1000h\x1b[?1002l");
+    assert(scr.st.mouse_mode == 1000);
+    parser::feed_slice(par, scr, pal, "\x1b[?1000l");
+    assert(scr.st.mouse_mode == 0);
     scr.st.mouse_mode = 1002;
     scr.st.mouse_sgr = true;
     input::encode_mouse(out, scr, 0, 2, 3, true);
@@ -1353,6 +1499,25 @@ fn test_sgr_mouse_encoding_and_drag_codes() {
     input::encode_mouse(out, scr, 35, 1, 2, true);
     assert(eq_bytes(out, "\x1b[<35;2;3M"));
 
+    // SGR-Pixels (1016): pixel coordinates, clamped to non-negative.
+    parser::feed_slice(par, scr, pal, "\x1b[?1016h");
+    assert(scr.st.mouse_pixels);
+    input::encode_mouse_xy(out, scr, 0, 2, 3, 17, 25, 0, true);
+    assert(eq_bytes(out, "\x1b[<0;18;26M"));
+    input::encode_mouse_xy(out, scr, 32, 4, 5, -2, -3, 0, true);
+    assert(eq_bytes(out, "\x1b[<32;1;1M"));
+    input::encode_mouse_xy(out, scr, 0, 4, 5, 17, 25, 0, false);
+    assert(eq_bytes(out, "\x1b[<0;18;26m"));
+    parser::feed_slice(par, scr, pal, "\x1b[?1016l");
+    input::encode_mouse_xy(out, scr, 0, 2, 3, 17, 25, 0, true);
+    assert(eq_bytes(out, "\x1b[<0;3;4M"));
+
+    // Modifier bits for both press and drag.
+    input::encode_mouse_xy(out, scr, 0, 2, 3, 0, 0, ffi::MOD_CTRL, true);
+    assert(eq_bytes(out, "\x1b[<16;3;4M"));
+    input::encode_mouse_xy(out, scr, 32, 2, 3, 0, 0, ffi::MOD_SHIFT | ffi::MOD_ALT, true);
+    assert(eq_bytes(out, "\x1b[<44;3;4M"));
+
     // Legacy X10 encoding: press, drag motion, release.
     scr.st.mouse_sgr = false;
     input::encode_mouse(out, scr, 0, 2, 3, true);
@@ -1361,6 +1526,53 @@ fn test_sgr_mouse_encoding_and_drag_codes() {
     assert(out.len == 6 && out[3] == 64 && out[4] == 36 && out[5] == 36);
     input::encode_mouse(out, scr, 0, 3, 3, false);
     assert(out.len == 6 && out[3] == 35 && out[4] == 36 && out[5] == 36);
+}
+
+fn test_fastfetch_colored_stream_and_scrollback() {
+    var pal = colors::default_palette();
+    var scr = screen::Screen { .. };
+    screen::init(scr, 127, 33, pal.fg, pal.bg, 100, 0);
+    var par = parser::Parser { .. };
+
+    // Representative colored Fastfetch stream: 35 CRLF lines, 24-bit SGR,
+    // section bars, and CSI 59G column alignment at 127x33.
+    var line: u8[>..] = [];
+    var all: u8[>..] = [];
+    for row in 0..35 {
+        line.clear();
+        line.append("\x1b[m\x1b[38;2;23;147;209m'ooo'\x1b[m\x1b[59G\x1b[38;2;233;233;237m");
+        if row == 5 {
+            line.append("\x1b[38;2;117;191;255m━━━\x1b[38;2;52;52;59m───\x1b[m 36%");
+        } else {
+            line.append("value-");
+            line.push((48 + ((row / 10) % 10)) as! u8);
+            line.push((48 + (row % 10)) as! u8);
+        }
+        line.append("\r\n");
+        all.append(line[..]);
+    }
+    parser::feed_slice(par, scr, pal, all[..]);
+
+    // 35 lines in a 33-row grid scroll 3 lines into scrollback: live row 0 is
+    // output line 3, live row 2 is output line 5 (the section bar).
+    assert(scr.st.sb_count >= 3);
+    let c0 = screen::visible_cell(scr, 58, 0); // text after CSI 59G = col 58 (0-based)
+    assert(c0.cp == 'v');
+    assert(c0.fg == 0xE9E9ED);
+    assert(screen::visible_cell(scr, 0, 0).cp == 39);
+    let bar = screen::visible_cell(scr, 58, 2);
+    assert(bar.cp == 0x2501);
+    assert(bar.fg == 0x75BFFF);
+    let bar_gray = screen::visible_cell(scr, 61, 2);
+    assert(bar_gray.cp == 0x2500);
+    assert(bar_gray.fg == 0x34343B);
+    let pct = screen::visible_cell(scr, 65, 2);
+    assert(pct.cp == '3');
+    // Scrollback holds the first three lines intact.
+    screen::scroll_viewport(scr, 3);
+    assert(screen::visible_cell(scr, 0, 0).cp == 39);
+    assert(screen::visible_cell(scr, 58, 0).cp == 'v');
+    screen::scroll_viewport(scr, -3);
 }
 
 fn main() {
@@ -1387,6 +1599,11 @@ fn main() {
     test_engine_scroll_down_alt_screen_and_live_invalidation();
     test_reset_sgr_and_fastfetch_stream_continuity();
     test_color_glyph_emoji_and_premultiplied_blend();
+    test_titlebar_hit_testing();
+    test_cursor_scale_and_hotspots();
+    test_zoom_glyph_cache_invalidation();
+    test_render_paint_cache_invalidation();
     test_sgr_mouse_encoding_and_drag_codes();
+    test_fastfetch_colored_stream_and_scrollback();
     print("goosy: all Goose unit tests passed");
 }

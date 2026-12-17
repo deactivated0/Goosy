@@ -217,6 +217,8 @@ struct ScreenState {
     origin_mode: bool = false,
     mouse_mode: i32 = 0,
     mouse_sgr: bool = false,
+    mouse_pixels: bool = false,
+    mouse_modes: u8 = 0,
     alt_scroll_mode: bool = true,
     kitty_keyboard_flags: i32 = 0,
     kitty_keyboard_stack: i32[..16] = [],
@@ -476,6 +478,8 @@ fn init(s: Screen&, cols: i32, rows: i32, fg: u32, bg: u32, sb_lines: i32, curso
     s.st.origin_mode = false;
     s.st.mouse_mode = 0;
     s.st.mouse_sgr = false;
+    s.st.mouse_pixels = false;
+    s.st.mouse_modes = 0;
     s.st.alt_scroll_mode = true;
     s.st.kitty_keyboard_flags = 0;
     s.st.kitty_keyboard_stack.clear();
@@ -1450,6 +1454,8 @@ fn leave_alt_screen(s: Screen&, restore_cursor: bool) {
     s.st.grid_offset = s.st.saved_grid_offset;
     s.st.mouse_mode = 0;
     s.st.mouse_sgr = false;
+    s.st.mouse_pixels = false;
+    s.st.mouse_modes = 0;
     s.st.kitty_keyboard_flags = 0;
     s.st.kitty_keyboard_stack.clear();
     s.st.scroll_top = 0; s.st.scroll_bottom = s.st.rows - 1;
@@ -1616,6 +1622,7 @@ fn resize(s: Screen&, new_cols: i32, new_rows: i32) {
         let aattrs = s.st.cur_attrs; let aul_style = s.st.cur_ul_style; let aul_color = s.st.cur_ul_color;
         let awrap = s.st.autowrap; let aorigin = s.st.origin_mode;
         let amouse = s.st.mouse_mode; let asgr = s.st.mouse_sgr;
+        let apixels = s.st.mouse_pixels; let amouse_modes = s.st.mouse_modes;
         let akitty = s.st.kitty_keyboard_flags;
         leave_alt_screen(s, true);
         resize_main_simple(s, nc, nr);
@@ -1646,6 +1653,7 @@ fn resize(s: Screen&, new_cols: i32, new_rows: i32) {
         s.st.cur_ul_style = aul_style; s.st.cur_ul_color = aul_color;
         s.st.autowrap = awrap; s.st.origin_mode = aorigin;
         s.st.mouse_mode = amouse; s.st.mouse_sgr = asgr;
+        s.st.mouse_pixels = apixels; s.st.mouse_modes = amouse_modes;
         s.st.kitty_keyboard_flags = akitty;
         mark_all_dirty(s);
         return;

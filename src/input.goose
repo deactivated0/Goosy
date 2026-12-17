@@ -320,24 +320,37 @@ fn push_u32_dec(out: u8[>..]&, v: i32) {
     while k >= 0 { out.push(buf[k]); k -= 1; }
 }
 
-fn encode_mouse(out: u8[>..]&, s: screen::Screen&, btn: i32, col: i32, row: i32, pressed: bool) {
+fn encode_mouse_xy(out: u8[>..]&, s: screen::Screen&, btn: i32,
+                    col: i32, row: i32, px: i32, py: i32, mods: i32, pressed: bool) {
     out.clear();
     if s.st.mouse_mode == 0 { return; }
-    let x1 = col + 1;
-    let y1 = row + 1;
+    var sb = btn;
+    if (mods & 1) != 0 { sb += 4; }   // Shift
+    if (mods & 4) != 0 { sb += 8; }   // Alt/Meta
+    if (mods & 2) != 0 { sb += 16; }  // Ctrl
+    var x1 = col + 1;
+    var y1 = row + 1;
+    if s.st.mouse_pixels {
+        x1 = if px < 0 { 1 } else { px + 1 };
+        y1 = if py < 0 { 1 } else { py + 1 };
+    }
     if s.st.mouse_sgr {
         out.append("\x1b[<");
-        push_u32_dec(out, btn);
+        push_u32_dec(out, sb);
         out.push(';');
         push_u32_dec(out, x1);
         out.push(';');
         push_u32_dec(out, y1);
         out.push(if pressed { 'M' } else { 'm' });
     } else if x1 <= 223 && y1 <= 223 {
-        let cb = if pressed { btn } else { 3 };
+        let cb = if pressed { sb } else { 3 };
         out.append("\x1b[M");
         out.push((32 + cb) as! u8);
         out.push((32 + x1) as! u8);
         out.push((32 + y1) as! u8);
     }
+}
+
+fn encode_mouse(out: u8[>..]&, s: screen::Screen&, btn: i32, col: i32, row: i32, pressed: bool) {
+    encode_mouse_xy(out, s, btn, col, row, 0, 0, 0, pressed);
 }

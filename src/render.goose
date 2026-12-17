@@ -37,11 +37,20 @@ var g_type: i32 = RENDERER_PIXMAN;
 
 fn init(pref: i32) -> i32 {
     g_type = RENDERER_PIXMAN;
+    g_w = 0; g_h = 0; g_stride = 0;
+    g_dmg = false;
+    g_dx0 = 0; g_dy0 = 0; g_dx1 = 0; g_dy1 = 0;
     return 0;
 }
 fn active_type() -> i32 { return g_type; }
-fn resize(w: i32, h: i32, scale: i32) {}
+fn invalidate() {
+    g_w = 0; g_h = 0; g_stride = 0;
+    g_dmg = false;
+    g_dx0 = 0; g_dy0 = 0; g_dx1 = 0; g_dy1 = 0;
+}
+fn resize(w: i32, h: i32, scale: i32) { invalidate(); }
 fn close() {
+    invalidate();
     image::clear();
 }
 
@@ -178,6 +187,10 @@ fn blend_premul_pixel(src_px: u32, dst_px: u32) -> u32 {
     return 0xFF000000 | (nr << 16) | (ng << 8) | nb;
 }
 
+fn color_pixel(bmp: u64, stride: i32, x: i32, y: i32) -> u32 {
+    return sys::rd_u32(bmp, (y as i64) * (stride as i64) + (x as i64) * 4);
+}
+
 fn blend_color(dx: i32, dy: i32, g: u64, max_w: i32, max_h: i32) {
     if g_px == 0 || g == 0 { return; }
     let bmp = sys::rd_u64(g, 32);
@@ -210,7 +223,7 @@ fn blend_color(dx: i32, dy: i32, g: u64, max_w: i32, max_h: i32) {
                 let tx = ox + x;
                 if tx >= 0 && tx < g_w {
                     let sxx = (x * gw) / dw;
-                    let src = sys::rd_u32(bmp, ((syy as i64) * (stride as i64) + (sxx as i64)) * 4);
+                    let src = color_pixel(bmp, stride, sxx, syy);
                     let a = (src >> 24) & 0xFF;
                     if a != 0 {
                         let off = ((ty as i64) * (g_stride as i64) + (tx as i64)) * 4;

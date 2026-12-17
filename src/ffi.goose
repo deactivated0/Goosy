@@ -135,6 +135,7 @@ fn render_end(request_frame_cb: bool) { render::end(request_frame_cb); }
 fn renderer_init(pref_type: i32) -> i32 { return render::init(pref_type); }
 fn renderer_get_active_type() -> i32 { return render::active_type(); }
 fn renderer_resize(width_px: i32, height_px: i32, scale: i32) { render::resize(width_px, height_px, scale); }
+fn renderer_invalidate() { render::invalidate(); }
 fn renderer_close() { render::close(); }
 
 let RENDERER_VULKAN: i32 = 1;

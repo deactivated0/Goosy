@@ -15,6 +15,17 @@ let BTN_NONE: i32  = 0;
 let BTN_MIN: i32   = 1;
 let BTN_MAX: i32   = 2;
 let BTN_CLOSE: i32 = 3;
+let TITLE_BTN_W: i32 = 38;
+
+// Title bar hit-testing stays in logical surface coordinates so it is
+// independent of output scale and fractional DPI rounding.
+fn hit_test_title_button(px: i32, py: i32, win_logical_w: i32, title_h_logical: i32) -> i32 {
+    if px < 0 || py < 0 || py >= title_h_logical || px >= win_logical_w { return BTN_NONE; }
+    if px >= win_logical_w - TITLE_BTN_W { return BTN_CLOSE; }
+    if px >= win_logical_w - 2 * TITLE_BTN_W { return BTN_MAX; }
+    if px >= win_logical_w - 3 * TITLE_BTN_W { return BTN_MIN; }
+    return BTN_NONE;
+}
 
 // Per-cell "buffer may contain non-black pixels" bitmap. Fresh wl_shm pages are
 // zero (opaque black), so blank default-background cells need no clear or fill.
@@ -23,15 +34,28 @@ let PAINT_MAX_CELLS: i32 = 512 * 256;
 var g_painted: u8[16384] = [0; 16384];
 var g_paint_cols: i32 = -1;
 var g_paint_rows: i32 = -1;
+var g_paint_cw: i32 = -1;
+var g_paint_ch: i32 = -1;
+var g_paint_scale: i32 = -1;
+var g_paint_gen: u32 = 0;
 
-fn paint_prepare(cols: i32, rows: i32) {
-    if cols == g_paint_cols && rows == g_paint_rows { return; }
-    if g_paint_cols >= 0 {
-        var i: i64 = 0;
-        while i < 16384 { g_painted[i] = 0; i += 1; }
-    }
+fn paint_reset() {
+    var i: i64 = 0;
+    while i < 16384 { g_painted[i] = 0; i += 1; }
+}
+
+fn paint_prepare(cols: i32, rows: i32, cell_w: i32, cell_h: i32, scale: i32) {
+    let gen = ffi::font_generation();
+    if cols == g_paint_cols && rows == g_paint_rows &&
+       cell_w == g_paint_cw && cell_h == g_paint_ch &&
+       scale == g_paint_scale && gen == g_paint_gen { return; }
+    if g_paint_cols >= 0 { paint_reset(); }
     g_paint_cols = cols;
     g_paint_rows = rows;
+    g_paint_cw = cell_w;
+    g_paint_ch = cell_h;
+    g_paint_scale = scale;
+    g_paint_gen = gen;
 }
 inline fn paint_get(row: i32, col: i32, cols: i32) -> bool {
     if row < 0 || row > g_paint_rows || col < 0 || col >= cols { return false; }
@@ -118,7 +142,7 @@ fn draw_title_bar(s: screen::Screen&, cfg: config::Config&, focused: bool,
     // 1. Clean title bar background (no separator border beneath the bar)
     ffi::render_fill_rect(0, 0, win_w, title_h, bar_bg);
 
-    let btn_w = 38 * scale;
+    let btn_w = TITLE_BTN_W * scale;
     let btn_max_x = win_w - 3 * btn_w;
 
     // 2. Window title icon & text
@@ -264,14 +288,14 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
     let win_w  = ffi::wl_width() * scale;
     let win_h  = ffi::wl_height() * scale;
 
-    paint_prepare(s.st.cols, s.st.rows);
+    paint_prepare(s.st.cols, s.st.rows, cell_w, cell_h, scale);
     let black_bg = (cfg.palette.bg == 0);
     if is_full {
-        if !black_bg {
-            ffi::render_fill_rect(0, title_h, win_w, win_h - title_h, cfg.palette.bg);
-        }
-        // Untouched wl_shm pages are already opaque black; padding never holds
-        // content, and cells are cleared per painted bit below.
+        // A full redraw can reuse an old wl_shm buffer after zoom, resize,
+        // scale or mode changes. Clear every pixel (including padding and the
+        // title bar) so stale glyphs cannot remain underneath the new layout.
+        ffi::render_fill_rect(0, 0, win_w, win_h, cfg.palette.bg);
+        paint_reset();
     }
 
     if is_csd && (is_full || s.st.title_dirty) {

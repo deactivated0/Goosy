@@ -1118,12 +1118,198 @@ fn handle_timer_repeat() {
     }
 }
 
-// ---- built-in cursor images (no theme library or theme file I/O) ----
+// ---- cursors: wl_cursor theme images with a premultiplied ARGB fallback ----
+let WL_SHM_FORMAT_ARGB8888: u32 = 0;
+var g_cur_lib_checked: bool = false;
+var g_cur_fn_load: u64 = 0;
+var g_cur_fn_destroy: u64 = 0;
+var g_cur_fn_get: u64 = 0;
+var g_cur_fn_buffer: u64 = 0;
+var g_cur_theme: u64 = 0;
+var g_cur_theme_scale: i32 = 0;
+var g_cur_theme_size: i32 = 0;
+var g_cur_retired_themes: u64[8] = [0; 8];
+var g_cur_retired_theme_count: i64 = 0;
+var g_cur_active_scale: i32 = 0;
 var g_cur_px: u64 = 0;
 var g_cur_total: u64 = 0;
 var g_cur_size: i32 = 24;
 var g_cur_slot: i64 = 2304;
 var g_cur_bufs: u64[7] = [0; 7];
+var g_cur_retired_px: u64[4] = [0; 4];
+var g_cur_retired_total: u64[4] = [0; 4];
+var g_cur_retired_bufs: u64[28] = [0; 28];
+var g_cur_retired_count: i64 = 0;
+
+fn cursor_env_int(name: const u8[:], fallback: i32) -> i32 {
+    let cn = sys::cstr_alloc(name);
+    let p = getenv(cn);
+    free(cn);
+    if p == 0 { return fallback; }
+    var v: i32 = 0;
+    var k: i64 = 0;
+    while true {
+        let ch = sys::rd_u8(p, k);
+        if ch < '0' || ch > '9' { break; }
+        v = v * 10 + ((ch - '0') as i32);
+        if v > 4096 { return fallback; }
+        k += 1;
+    }
+    if k == 0 { return fallback; }
+    return v;
+}
+fn cursor_size_logical() -> i32 {
+    var v = cursor_env_int("XCURSOR_SIZE", 24);
+    if v < 8 || v > 128 { v = 24; }
+    return v;
+}
+
+// Hotspot coordinates in wl_pointer.set_cursor are surface-local, so a
+// scaled theme image hotspot (in buffer pixels) is divided by buffer_scale.
+fn cursor_scaled_hotspot(hotspot_px: u32, scale: i32) -> i32 {
+    let sc = if scale < 1 { 1 } else { scale };
+    return (hotspot_px as i32) / sc;
+}
+fn cursor_buffer_scale_for(w: i32, h: i32, scale: i32) -> i32 {
+    var bs = if scale < 1 { 1 } else { scale };
+    while bs > 1 && (w <= 0 || h <= 0 || (w % bs) != 0 || (h % bs) != 0) { bs -= 1; }
+    return bs;
+}
+fn cursor_builtin_hotspot(shape: i32, size_px: i32, scale: i32) -> i32, i32 {
+    let sc = if scale < 1 { 1 } else { scale };
+    let hx: i32 = if shape == 1 { 2 } else if shape == 2 { 8 } else if shape == 0 { 11 } else { 12 };
+    let hy: i32 = if shape == 1 { 2 } else if shape == 2 { 5 } else if shape == 0 { 12 } else { 12 };
+    return ((hx * size_px) / 24) / sc, ((hy * size_px) / 24) / sc;
+}
+
+fn ensure_cursor_lib() -> bool {
+    if !g_cur_lib_checked {
+        g_cur_lib_checked = true;
+        let lib = sys::cstr_alloc("libwayland-cursor.so.0");
+        let h = dlopen(lib, 2);
+        free(lib);
+        if h != 0 {
+            let n1 = sys::cstr_alloc("wl_cursor_theme_load");
+            g_cur_fn_load = dlsym(h, n1);
+            free(n1);
+            let n2 = sys::cstr_alloc("wl_cursor_theme_destroy");
+            g_cur_fn_destroy = dlsym(h, n2);
+            free(n2);
+            let n3 = sys::cstr_alloc("wl_cursor_theme_get_cursor");
+            g_cur_fn_get = dlsym(h, n3);
+            free(n3);
+            let n4 = sys::cstr_alloc("wl_cursor_image_get_buffer");
+            g_cur_fn_buffer = dlsym(h, n4);
+            free(n4);
+        }
+    }
+    return g_cur_fn_load != 0 && g_cur_fn_destroy != 0 && g_cur_fn_get != 0 && g_cur_fn_buffer != 0;
+}
+fn retire_cursor_theme() {
+    if g_cur_theme == 0 { return; }
+    // Keep old theme buffers alive until close: the compositor may still read
+    // the previous cursor image during a scale/theme transition.
+    if g_cur_retired_theme_count < 8 {
+        g_cur_retired_themes[g_cur_retired_theme_count] = g_cur_theme;
+        g_cur_retired_theme_count += 1;
+    } else if g_cur_fn_destroy != 0 {
+        let _ = libffi::call1(g_cur_fn_destroy, true, g_cur_theme);
+    }
+    g_cur_theme = 0;
+    g_cur_theme_scale = 0;
+    g_cur_theme_size = 0;
+}
+fn ensure_cursor_theme(scale: i32) -> bool {
+    if !ensure_cursor_lib() { return false; }
+    let base = cursor_size_logical();
+    var size = base * scale;
+    if size < 8 { size = 8; }
+    if size > 256 { size = 256; }
+    if g_cur_theme != 0 && g_cur_theme_scale == scale && g_cur_theme_size == size { return true; }
+    if g_cur_theme != 0 { retire_cursor_theme(); }
+    let shm = sys::rd_u64(g_st, S_SHM);
+    if shm == 0 { return false; }
+    var namep: u64 = 0;
+    let tn = sys::cstr_alloc("XCURSOR_THEME");
+    let p = getenv(tn);
+    free(tn);
+    if p != 0 && sys::rd_u8(p, 0) != 0 { namep = p; }
+    let th = libffi::call3(g_cur_fn_load, false, namep, size as u64, shm);
+    if th == 0 { return false; }
+    g_cur_theme = th;
+    g_cur_theme_scale = scale;
+    g_cur_theme_size = size;
+    return true;
+}
+fn cursor_get_named(name: const u8[:]) -> u64 {
+    if g_cur_theme == 0 || g_cur_fn_get == 0 { return 0; }
+    let cn = sys::cstr_alloc(name);
+    let cur = libffi::call2(g_cur_fn_get, false, g_cur_theme, cn);
+    free(cn);
+    return cur;
+}
+fn cursor_theme_lookup(shape: i32) -> u64 {
+    var cur: u64 = 0;
+    if shape == 0 {
+        cur = cursor_get_named("text");
+        if cur == 0 { cur = cursor_get_named("xterm"); }
+        if cur == 0 { cur = cursor_get_named("ibeam"); }
+    } else if shape == 1 {
+        cur = cursor_get_named("left_ptr");
+        if cur == 0 { cur = cursor_get_named("default"); }
+        if cur == 0 { cur = cursor_get_named("arrow"); }
+    } else if shape == 2 {
+        cur = cursor_get_named("pointer");
+        if cur == 0 { cur = cursor_get_named("hand2"); }
+        if cur == 0 { cur = cursor_get_named("pointing_hand"); }
+    } else if shape == 3 {
+        cur = cursor_get_named("ns-resize");
+        if cur == 0 { cur = cursor_get_named("size_ver"); }
+        if cur == 0 { cur = cursor_get_named("sb_v_double_arrow"); }
+    } else if shape == 4 {
+        cur = cursor_get_named("ew-resize");
+        if cur == 0 { cur = cursor_get_named("size_hor"); }
+        if cur == 0 { cur = cursor_get_named("sb_h_double_arrow"); }
+    } else if shape == 5 {
+        cur = cursor_get_named("nwse-resize");
+        if cur == 0 { cur = cursor_get_named("size_fdiag"); }
+        if cur == 0 { cur = cursor_get_named("c14"); }
+    } else {
+        cur = cursor_get_named("nesw-resize");
+        if cur == 0 { cur = cursor_get_named("size_bdiag"); }
+        if cur == 0 { cur = cursor_get_named("c12"); }
+    }
+    return cur;
+}
+fn apply_theme_cursor(st: u64, ptr: u64, cs: u64, shape: i32, scale: i32) -> bool {
+    if !ensure_cursor_theme(scale) { return false; }
+    let cur = cursor_theme_lookup(shape);
+    if cur == 0 { return false; }
+    let count = sys::rd_u32(cur, 0);
+    let images = sys::rd_u64(cur, 8);
+    if count == 0 || images == 0 { return false; }
+    let img = sys::rd_u64(images, 0);
+    if img == 0 { return false; }
+    let w = sys::rd_u32(img, 0) as i32;
+    let h = sys::rd_u32(img, 4) as i32;
+    if w <= 0 || h <= 0 { return false; }
+    let buf = libffi::call1(g_cur_fn_buffer, false, img);
+    if buf == 0 { return false; }
+    let bs = cursor_buffer_scale_for(w, h, scale);
+    let lw = w / bs;
+    let lh = h / bs;
+    if lw <= 0 || lh <= 0 { return false; }
+    var hx = cursor_scaled_hotspot(sys::rd_u32(img, 8), bs);
+    var hy = cursor_scaled_hotspot(sys::rd_u32(img, 12), bs);
+    if hx < 0 { hx = 0; } else if hx >= lw { hx = lw - 1; }
+    if hy < 0 { hy = 0; } else if hy >= lh { hy = lh - 1; }
+    if wl_proxy_get_version(cs) >= 3 { let _ = req1(cs, 8, 0, 0, bs as u64); }
+    let _ = req3(cs, 1, 0, 0, buf, 0, 0);
+    let _ = req4(cs, 9, 0, 0, 0, 0, w as u64, h as u64);
+    let _ = req0(cs, 6, 0, 0);
+    let _ = req4(ptr, 0, 0, 0, sys::rd_u32(st, S_LAST_SERIAL), cs, hx as u64, hy as u64);
+    return true;
+}
 
 inline fn cur_tri(ux: i32, uy: i32, ax: i32, ay: i32, bx: i32, by: i32, cx: i32, cy: i32) -> bool {
     let d1 = (ux - ax) * (by - ay) - (uy - ay) * (bx - ax);
@@ -1163,26 +1349,37 @@ fn cursor_hit(shape: i32, u: i32, v: i32) -> bool {
 }
 
 fn ensure_cursor() -> bool {
-    if g_cur_px != 0 { return true; }
     let st = g_st;
     let shm = sys::rd_u64(st, S_SHM);
     if shm == 0 { return false; }
-    var size: i32 = 24;
-    let szs = getenv(sys::cstr_alloc("XCURSOR_SIZE"));
-    if szs != 0 {
-        var v: i32 = 0;
-        var k: i64 = 0;
-        while true {
-            let ch = sys::rd_u8(szs, k);
-            if ch < '0' || ch > '9' { break; }
-            v = v * 10 + ((ch - '0') as i32);
-            k += 1;
-        }
-        if v >= 16 && v <= 128 { size = v; }
-    }
     let sc = sys::rd_i32(st, S_SCALE);
-    if sc > 1 { size *= sc; }
-    if size > 128 { size = 128; }
+    let scale = if sc < 1 { 1 } else { sc };
+    var size = cursor_size_logical() * scale;
+    if size < 16 { size = 16; }
+    if size > 256 { size = 256; }
+    if g_cur_px != 0 && g_cur_size == size && g_cur_bufs[0] != 0 { return true; }
+    if g_cur_px != 0 {
+        if g_cur_retired_count < 4 {
+            let ri = g_cur_retired_count;
+            g_cur_retired_px[ri] = g_cur_px;
+            g_cur_retired_total[ri] = g_cur_total;
+            var k: i64 = 0;
+            while k < 7 {
+                g_cur_retired_bufs[ri * 7 + k] = g_cur_bufs[k];
+                g_cur_bufs[k] = 0;
+                k += 1;
+            }
+            g_cur_retired_count += 1;
+        } else {
+            var k: i64 = 0;
+            while k < 7 {
+                if g_cur_bufs[k] != 0 { destroy_req(g_cur_bufs[k], 0); g_cur_bufs[k] = 0; }
+                k += 1;
+            }
+            munmap(g_cur_px, g_cur_total);
+        }
+        g_cur_px = 0;
+    }
     let stride = size * 4;
     let slot = (stride as i64) * (size as i64);
     let total = slot * 7;
@@ -1197,7 +1394,7 @@ fn ensure_cursor() -> bool {
     var i: i64 = 0;
     while i < 7 {
         let wb = req6(pool, 0, iface("wl_buffer"), 0, 0, (i * slot) as u64,
-                      size as u64, size as u64, stride as u64, 0);
+                      size as u64, size as u64, stride as u64, WL_SHM_FORMAT_ARGB8888 as u64);
         if wb == 0 { destroy_req(pool, 1); munmap(px, total as u64); return false; }
         g_cur_bufs[i] = wb;
         i += 1;
@@ -1207,6 +1404,13 @@ fn ensure_cursor() -> bool {
     g_cur_size = size;
     g_cur_slot = slot;
     g_cur_total = total as u64;
+    // Render every fallback image once before any buffer is attached, so a
+    // shape change never writes pixels the compositor may still be sampling.
+    var s: i32 = 0;
+    while s < 7 {
+        draw_cursor(s, g_cur_px + (s as i64 * slot) as u64, size, slot);
+        s += 1;
+    }
     return true;
 }
 
@@ -1231,20 +1435,36 @@ fn draw_cursor(shape: i32, px: u64, size: i32, slot: i64) {
     }
 }
 
+fn apply_builtin_cursor(st: u64, ptr: u64, cs: u64, idx: i32, scale: i32) -> bool {
+    if !ensure_cursor() { return false; }
+    let size = g_cur_size;
+    let buf = g_cur_bufs[idx];
+    if buf == 0 { return false; }
+    if wl_proxy_get_version(cs) >= 3 { let _ = req1(cs, 8, 0, 0, scale as u64); }
+    let _ = req3(cs, 1, 0, 0, buf, 0, 0);
+    let _ = req4(cs, 9, 0, 0, 0, 0, size as u64, size as u64);
+    let _ = req0(cs, 6, 0, 0);
+    let hx, hy = cursor_builtin_hotspot(idx, size, scale);
+    let _ = req4(ptr, 0, 0, 0, sys::rd_u32(st, S_LAST_SERIAL), cs, hx as u64, hy as u64);
+    return true;
+}
+
 fn set_cursor_shape(shape: i32) {
     let st = g_st;
     if st == 0 { return; }
     let ptr = sys::rd_u64(st, S_POINTER);
     if ptr == 0 { return; }
-    if sys::rd_i32(st, S_CURSOR_SHAPE) == shape && sys::rd_u64(st, S_CURSOR_SURFACE) != 0 { return; }
-    sys::wr_i32(st, S_CURSOR_SHAPE, shape);
+    let sc0 = sys::rd_i32(st, S_SCALE);
+    let scale = if sc0 < 1 { 1 } else { sc0 };
     var idx = shape;
     if idx < 0 || idx > 6 { idx = 1; }
-    if !ensure_cursor() { return; }
-    let size = g_cur_size;
-    let slot = g_cur_slot;
-    let base = g_cur_px + (idx as i64 * slot) as u64;
-    draw_cursor(idx, base, size, slot);
+    if g_cur_active_scale != scale {
+        // DPI/output scale changed: rebuild cursor resources and force reapply
+        // even if the logical shape is unchanged.
+        g_cur_active_scale = scale;
+        sys::wr_i32(st, S_CURSOR_SHAPE, -1);
+    }
+    if sys::rd_i32(st, S_CURSOR_SHAPE) == idx && sys::rd_u64(st, S_CURSOR_SURFACE) != 0 { return; }
     var cs = sys::rd_u64(st, S_CURSOR_SURFACE);
     if cs == 0 {
         let comp = sys::rd_u64(st, S_COMPOSITOR);
@@ -1253,15 +1473,13 @@ fn set_cursor_shape(shape: i32) {
         sys::wr_u64(st, S_CURSOR_SURFACE, cs);
     }
     if cs == 0 { return; }
-    let buf = g_cur_bufs[idx];
-    if buf == 0 { return; }
-    let _ = req3(cs, 1, 0, 0, buf, 0, 0);
-    let _ = req4(cs, 9, 0, 0, 0, 0, size as u64, size as u64);
-    let _ = req0(cs, 6, 0, 0);
-    let hx: i32 = if idx == 1 { 2 } else if idx == 2 { 8 } else if idx == 0 { 11 } else { 12 };
-    let hy: i32 = if idx == 1 { 2 } else if idx == 2 { 5 } else if idx == 0 { 12 } else { 12 };
-    let _ = req4(ptr, 0, 0, 0, sys::rd_u32(st, S_LAST_SERIAL),
-                 cs, ((hx * size) / 24) as u64, ((hy * size) / 24) as u64);
+    var applied = false;
+    if ensure_cursor_theme(scale) && apply_theme_cursor(st, ptr, cs, idx, scale) {
+        applied = true;
+    } else {
+        applied = apply_builtin_cursor(st, ptr, cs, idx, scale);
+    }
+    if applied { sys::wr_i32(st, S_CURSOR_SHAPE, idx); }
 }
 
 // ---- shm buffers ----
@@ -1702,6 +1920,39 @@ fn close() {
         munmap(g_cur_px, g_cur_total);
         g_cur_px = 0;
     }
+    var rri: i64 = 0;
+    while rri < g_cur_retired_count {
+        var rk: i64 = 0;
+        while rk < 7 {
+            let rb = g_cur_retired_bufs[rri * 7 + rk];
+            if rb != 0 { destroy_req(rb, 0); g_cur_retired_bufs[rri * 7 + rk] = 0; }
+            rk += 1;
+        }
+        if g_cur_retired_px[rri] != 0 {
+            munmap(g_cur_retired_px[rri], g_cur_retired_total[rri]);
+            g_cur_retired_px[rri] = 0;
+        }
+        rri += 1;
+    }
+    g_cur_retired_count = 0;
+    if g_cur_fn_destroy != 0 {
+        if g_cur_theme != 0 {
+            let _ = libffi::call1(g_cur_fn_destroy, true, g_cur_theme);
+            g_cur_theme = 0;
+        }
+        var tri: i64 = 0;
+        while tri < g_cur_retired_theme_count {
+            if g_cur_retired_themes[tri] != 0 {
+                let _ = libffi::call1(g_cur_fn_destroy, true, g_cur_retired_themes[tri]);
+                g_cur_retired_themes[tri] = 0;
+            }
+            tri += 1;
+        }
+    }
+    g_cur_retired_theme_count = 0;
+    g_cur_theme_scale = 0;
+    g_cur_theme_size = 0;
+    g_cur_active_scale = 0;
     destroy_shm_buffer(st, S_BUF0);
     let fs = sys::rd_u64(st, S_FRACT_SCALE);
     if fs != 0 { destroy_req(fs, 0); }

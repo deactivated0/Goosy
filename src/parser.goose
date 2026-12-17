@@ -246,6 +246,13 @@ inline fn apply_sgr1(s: screen::Screen&, pal: colors::Palette&, code: i32) {
     }
 }
 
+fn derive_mouse_mode(mask: u8) -> i32 {
+    if (mask & 4) != 0 { return 1003; }
+    if (mask & 2) != 0 { return 1002; }
+    if (mask & 1) != 0 { return 1000; }
+    return 0;
+}
+
 fn apply_dec_private_mode(s: screen::Screen&, mode: i32, enable: bool) {
     match mode {
         1 => { s.st.app_cursor = enable; },
@@ -260,8 +267,18 @@ fn apply_dec_private_mode(s: screen::Screen&, mode: i32, enable: bool) {
             if enable { screen::enter_alt_screen(s, true, true); }
             else { screen::leave_alt_screen(s, true); }
         },
-        1000, 1002, 1003 => { s.st.mouse_mode = if enable { mode } else { 0 }; },
+        1000, 1002, 1003 => {
+            // The three tracking modes are independent in xterm/Foot.  Apps
+            // such as crossterm/ratatui enable all of them and may toggle one
+            // off later; clearing mouse_mode on any DECRST drops the still
+            // active modes and breaks dragging.
+            let bit: u8 = if mode == 1000 { 1 } else if mode == 1002 { 2 } else { 4 };
+            if enable { s.st.mouse_modes = s.st.mouse_modes | bit; }
+            else { s.st.mouse_modes = s.st.mouse_modes & (~bit); }
+            s.st.mouse_mode = derive_mouse_mode(s.st.mouse_modes);
+        },
         1006 => { s.st.mouse_sgr = enable; },
+        1016 => { s.st.mouse_pixels = enable; },
         1007 => { s.st.alt_scroll_mode = enable; },
         2004 => { s.st.bracketed_paste = enable; },
         _ => {},
@@ -351,6 +368,8 @@ fn dispatch_csi(p: Parser&, s: screen::Screen&, pal: colors::Palette&, final_b: 
         s.st.kitty_keyboard_stack.clear();
         s.st.mouse_mode = 0;
         s.st.mouse_sgr = false;
+        s.st.mouse_pixels = false;
+        s.st.mouse_modes = 0;
         s.st.cursor_style = 0;
         s.st.bracketed_paste = false;
         return;

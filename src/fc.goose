@@ -81,3 +81,40 @@ fn pattern_format(pat: u64, fmt: u64) -> u64 {
 fn str_free(s: u64) {
     if ensure() { let _ = libffi::call1(g_strfree, true, s); }
 }
+
+// Ask fontconfig for the best scalable font that covers one codepoint.
+// Returns an FcChar8* path owned by Fontconfig (free with str_free), or 0.
+// This mirrors the charset-based fallback Foot performs for PUA/Nerd icons.
+fn match_charset_file(cp: u32) -> u64 {
+    if !ensure() { return 0; }
+    let prefix: const u8[:] = ":scalable=true:charset=";
+    var buf: u8[>..] = [];
+    var i: i64 = 0;
+    while i < prefix.len { buf.push(prefix[i]); i += 1; }
+    var started = false;
+    var shift: i32 = 28;
+    while shift >= 0 {
+        let d = ((cp >> (shift as u32)) & 0xF) as u32;
+        if d != 0 || started || shift == 0 {
+            buf.push(if d < 10 { (48 + d) as u8 } else { (87 + d) as u8 });
+            started = true;
+        }
+        shift -= 4;
+    }
+    let c = sys::cstr_alloc(buf[..]);
+    if c == 0 { return 0; }
+    let pat = name_parse(c);
+    free(c);
+    if pat == 0 { return 0; }
+    let _ = config_substitute(0, pat, 0);
+    default_substitute(pat);
+    var res: i32 = 0;
+    let matched = font_match(0, pat, res);
+    pattern_destroy(pat);
+    if matched == 0 { return 0; }
+    let fmt = sys::cstr_alloc("%{file}");
+    let file = pattern_format(matched, fmt);
+    free(fmt);
+    pattern_destroy(matched);
+    return file;
+}

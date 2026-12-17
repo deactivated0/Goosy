@@ -37,6 +37,24 @@ fn px_to_cell(px: i32, py: i32, scale: i32, pad_px: i32, cell_w: i32, cell_h: i3
     return c, r;
 }
 
+fn mouse_px_coords(scr: screen::Screen&, px: i32, py: i32, sc: i32, pad_px: i32,
+                   cw: i32, ch: i32, title_h: i32) -> i32, i32 {
+    var mx = px * sc - pad_px * sc;
+    var my = py * sc - title_h - pad_px * sc;
+    let max_x = scr.st.cols * cw - 1;
+    let max_y = scr.st.rows * ch - 1;
+    if mx < 0 { mx = 0; } else if max_x >= 0 && mx > max_x { mx = max_x; }
+    if my < 0 { my = 0; } else if max_y >= 0 && my > max_y { my = max_y; }
+    return mx, my;
+}
+
+fn send_mouse(out: u8[>..]&, scr: screen::Screen&, btn: i32, px: i32, py: i32,
+              sc: i32, pad_px: i32, cw: i32, ch: i32, title_h: i32, mods: i32, pressed: bool) {
+    let c, r = px_to_cell(px, py, sc, pad_px, cw, ch, scr.st.cols, scr.st.rows, title_h);
+    let mx, my = mouse_px_coords(scr, px, py, sc, pad_px, cw, ch, title_h);
+    input::encode_mouse_xy(out, scr, btn, c, r, mx, my, mods, pressed);
+}
+
 fn update_drag_endpoint(scr: screen::Screen&, px: i32, py: i32, sc: i32, pad_px: i32, title_h: i32, override_row: i32) {
     let c, pr = px_to_cell(px, py, sc, pad_px, ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
     let r = if override_row >= 0 && override_row < scr.st.rows { override_row } else { pr };
@@ -44,19 +62,8 @@ fn update_drag_endpoint(scr: screen::Screen&, px: i32, py: i32, sc: i32, pad_px:
     screen::update_drag_abs(scr, c, abs_r);
 }
 
-fn hit_test_title_bar(px: i32, py: i32, win_w: i32, title_h: i32, scale: i32) -> i32 {
-    let y = py * scale;
-    if y < 0 || y >= title_h { return renderer::BTN_NONE; }
-    let x = px * scale;
-    let btn_w = 38 * scale;
-    if x >= win_w - btn_w {
-        return renderer::BTN_CLOSE;
-    } else if x >= win_w - 2 * btn_w {
-        return renderer::BTN_MAX;
-    } else if x >= win_w - 3 * btn_w {
-        return renderer::BTN_MIN;
-    }
-    return renderer::BTN_NONE;
+fn hit_test_title_bar(px: i32, py: i32, win_logical_w: i32, title_h_logical: i32) -> i32 {
+    return renderer::hit_test_title_button(px, py, win_logical_w, title_h_logical);
 }
 
 let RESIZE_NONE: i32         = 0;
@@ -114,6 +121,9 @@ fn adjust_font(scr: screen::Screen&, cfg: config::Config&, font_size: i32&, base
                                cfg.padding, cw, ch, title_h);
         screen::resize(scr, nc, nr);
         ffi::pty_resize(nc, nr, nc * cw, nr * ch);
+        // Drop stale glyph metrics, damage state and cached paint bits before
+        // the next frame is composed from the old SHM buffer.
+        ffi::renderer_invalidate();
         screen::mark_all_dirty(scr);
     }
 }
@@ -203,12 +213,15 @@ fn main() {
     var last_autoscroll_ns: i64 = 0;
 
     var mouse_btn_held: i32  = -1; // 0=left, 1=middle, 2=right held by app
+    var mouse_last_px: i32 = -1;
+    var mouse_last_py: i32 = -1;
     var ctrl_link_press      = false;
     var mouse_press_c: i32   = 0;
     var mouse_press_r: i32   = 0;
 
     var hover_btn: i32           = renderer::BTN_NONE;
     var pressed_btn: i32         = renderer::BTN_NONE;
+    var titlebar_drag: bool      = false;
     var last_title_click_ns: i64 = 0;
 
     // Multi-click tracking (single / double / triple / quad)
@@ -336,7 +349,8 @@ fn main() {
                     autoscroll_active = false;
                     ctrl_link_press = false;
                     if mouse_btn_held >= 0 {
-                        input::encode_mouse(mouse_out, scr, mouse_btn_held, mouse_press_c, mouse_press_r, false);
+                        input::encode_mouse_xy(mouse_out, scr, mouse_btn_held, mouse_press_c, mouse_press_r,
+                                               mouse_press_c * ffi::font_cell_width(), mouse_press_r * ffi::font_cell_height(), 0, false);
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                         mouse_btn_held = -1;
                     }
@@ -477,15 +491,23 @@ fn main() {
             } else if ev == ffi::EV_POINTER_MOTION {
                 ptr_x = ffi::wl_ev_a();
                 ptr_y = ffi::wl_ev_b();
+                let mods = ffi::wl_ev_c();
                 let sc = ffi::wl_scale();
                 let is_csd = cfg.title_bar && (ffi::wl_is_csd() != 0);
                 let title_h = if is_csd { cfg.title_bar_height * sc } else { 0 };
-                let win_w = ffi::wl_width() * sc;
+                let title_h_logical = if is_csd { cfg.title_bar_height } else { 0 };
                 let win_logical_w = ffi::wl_width();
                 let win_logical_h = ffi::wl_height();
+                let in_titlebar = title_h_logical > 0 && ptr_y >= 0 && ptr_y < title_h_logical;
+                let title_btn = if in_titlebar {
+                    renderer::hit_test_title_button(ptr_x, ptr_y, win_logical_w, title_h_logical)
+                } else { renderer::BTN_NONE };
                 let is_resizable = (ffi::wl_is_maximized() == 0) && (ffi::wl_is_fullscreen() == 0);
                 let resize_margin: i32 = if cfg.padding > 2 { 2 } else { 1 };
-                let resize_edge = if is_resizable { hit_test_resize(ptr_x, ptr_y, win_logical_w, win_logical_h, resize_margin) } else { RESIZE_NONE };
+                // Title bar controls win over the resize border at window edges.
+                let resize_edge = if is_resizable && title_btn == renderer::BTN_NONE {
+                    hit_test_resize(ptr_x, ptr_y, win_logical_w, win_logical_h, resize_margin)
+                } else { RESIZE_NONE };
 
                 if drag_left {
                     update_drag_endpoint(scr, ptr_x, ptr_y, sc, cfg.padding, title_h, -1);
@@ -514,21 +536,33 @@ fn main() {
                         }
                     }
                 } else if mouse_btn_held >= 0 && (scr.st.mouse_mode == 1002 || scr.st.mouse_mode == 1003) {
-                    let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
-                    if c != mouse_press_c || r != mouse_press_r {
+                    let cw = ffi::font_cell_width();
+                    let ch = ffi::font_cell_height();
+                    let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding, cw, ch, scr.st.cols, scr.st.rows, title_h);
+                    let mx, my = mouse_px_coords(scr, ptr_x, ptr_y, sc, cfg.padding, cw, ch, title_h);
+                    if c != mouse_press_c || r != mouse_press_r ||
+                       (scr.st.mouse_pixels && (mx != mouse_last_px || my != mouse_last_py)) {
                         mouse_press_c = c;
                         mouse_press_r = r;
-                        input::encode_mouse(mouse_out, scr, 32 + mouse_btn_held, c, r, true);
+                        mouse_last_px = mx;
+                        mouse_last_py = my;
+                        send_mouse(mouse_out, scr, 32 + mouse_btn_held, ptr_x, ptr_y, sc, cfg.padding,
+                                   cw, ch, title_h, mods, true);
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                     }
                 } else if scr.st.mouse_mode == 1003 && mouse_btn_held < 0 && !drag_left && !drag_right {
-                    let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
-                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
-                    if c != mouse_press_c || r != mouse_press_r {
+                    let cw = ffi::font_cell_width();
+                    let ch = ffi::font_cell_height();
+                    let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding, cw, ch, scr.st.cols, scr.st.rows, title_h);
+                    let mx, my = mouse_px_coords(scr, ptr_x, ptr_y, sc, cfg.padding, cw, ch, title_h);
+                    if c != mouse_press_c || r != mouse_press_r ||
+                       (scr.st.mouse_pixels && (mx != mouse_last_px || my != mouse_last_py)) {
                         mouse_press_c = c;
                         mouse_press_r = r;
-                        input::encode_mouse(mouse_out, scr, 35, c, r, true);
+                        mouse_last_px = mx;
+                        mouse_last_py = my;
+                        send_mouse(mouse_out, scr, 35, ptr_x, ptr_y, sc, cfg.padding,
+                                   cw, ch, title_h, mods, true);
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                     }
                 } else if drag_right {
@@ -541,8 +575,8 @@ fn main() {
                         scr.st.title_dirty = true;
                     }
                     ffi::wl_set_cursor_shape(cursor_for_resize_edge(resize_edge));
-                } else if title_h > 0 && ptr_y * sc < title_h {
-                    let next_hover = hit_test_title_bar(ptr_x, ptr_y, win_w, title_h, sc);
+                } else if in_titlebar {
+                    let next_hover = title_btn;
                     if hover_btn != next_hover {
                         hover_btn = next_hover;
                         scr.st.title_dirty = true;
@@ -575,40 +609,59 @@ fn main() {
                 let sc      = ffi::wl_scale();
                 let is_csd  = cfg.title_bar && (ffi::wl_is_csd() != 0);
                 let title_h = if is_csd { cfg.title_bar_height * sc } else { 0 };
+                let title_h_logical = if is_csd { cfg.title_bar_height } else { 0 };
                 let win_logical_w = ffi::wl_width();
                 let win_logical_h = ffi::wl_height();
+                let in_titlebar = title_h_logical > 0 && ptr_y >= 0 && ptr_y < title_h_logical;
+                // Hit-test the button directly from the click coordinates. Do not
+                // depend on hover state, which can be stale if no motion event
+                // arrived before the press.
+                let title_btn = if in_titlebar {
+                    renderer::hit_test_title_button(ptr_x, ptr_y, win_logical_w, title_h_logical)
+                } else { renderer::BTN_NONE };
                 let is_resizable = (ffi::wl_is_maximized() == 0) && (ffi::wl_is_fullscreen() == 0);
                 let resize_margin: i32 = if cfg.padding > 2 { 2 } else { 1 };
-                let resize_edge = if is_resizable { hit_test_resize(ptr_x, ptr_y, win_logical_w, win_logical_h, resize_margin) } else { RESIZE_NONE };
+                let resize_edge = if is_resizable && title_btn == renderer::BTN_NONE {
+                    hit_test_resize(ptr_x, ptr_y, win_logical_w, win_logical_h, resize_margin)
+                } else { RESIZE_NONE };
+                let is_left_release = (btn == 272) && !pressed;
 
-                if resize_edge != RESIZE_NONE && btn == 272 && pressed && !drag_left && !drag_right {
+                if is_left_release && pressed_btn != renderer::BTN_NONE {
+                    // Always consume the release of a title bar button, even if
+                    // the pointer moved outside the button before releasing.
+                    let was_pressed = pressed_btn;
+                    pressed_btn = renderer::BTN_NONE;
+                    scr.st.title_dirty = true;
+                    if was_pressed == renderer::BTN_CLOSE && title_btn == renderer::BTN_CLOSE {
+                        running = false;
+                        break;
+                    } else if was_pressed == renderer::BTN_MAX && title_btn == renderer::BTN_MAX {
+                        ffi::wl_toplevel_toggle_maximize();
+                    } else if was_pressed == renderer::BTN_MIN && title_btn == renderer::BTN_MIN {
+                        ffi::wl_toplevel_minimize();
+                    }
+                } else if btn == 272 && pressed && title_btn != renderer::BTN_NONE && !drag_left && !drag_right {
+                    // Title bar buttons take priority over the nearby resize edge.
+                    pressed_btn = title_btn;
+                    titlebar_drag = false;
+                    scr.st.title_dirty = true;
+                } else if is_left_release && titlebar_drag {
+                    // Finish a title bar background drag/maximize gesture.
+                    titlebar_drag = false;
+                } else if resize_edge != RESIZE_NONE && btn == 272 && pressed && !drag_left && !drag_right {
                     ffi::wl_toplevel_resize(resize_edge);
-                } else if title_h > 0 && ptr_y * sc < title_h && !drag_left && !drag_right {
-                    if btn == 272 { // Left click
+                } else if in_titlebar && !drag_left && !drag_right {
+                    if btn == 272 {
                         if pressed {
-                            pressed_btn = hover_btn;
-                            scr.st.title_dirty = true;
-                            if hover_btn == renderer::BTN_NONE {
-                                let now = ffi::time_monotonic_ns();
-                                if now - last_title_click_ns < 350000000 {
-                                    ffi::wl_toplevel_toggle_maximize();
-                                    last_title_click_ns = 0;
-                                } else {
-                                    last_title_click_ns = now;
-                                    ffi::wl_toplevel_move();
-                                }
-                            }
-                        } else {
-                            let was_pressed = pressed_btn;
                             pressed_btn = renderer::BTN_NONE;
-                            scr.st.title_dirty = true;
-                            if was_pressed == renderer::BTN_CLOSE && hover_btn == renderer::BTN_CLOSE {
-                                running = false;
-                                break;
-                            } else if was_pressed == renderer::BTN_MAX && hover_btn == renderer::BTN_MAX {
+                            titlebar_drag = true;
+                            let now = ffi::time_monotonic_ns();
+                            if now - last_title_click_ns < 350000000 {
                                 ffi::wl_toplevel_toggle_maximize();
-                            } else if was_pressed == renderer::BTN_MIN && hover_btn == renderer::BTN_MIN {
-                                ffi::wl_toplevel_minimize();
+                                last_title_click_ns = 0;
+                            } else {
+                                last_title_click_ns = now;
+                                ffi::wl_toplevel_move();
                             }
                         }
                     }
@@ -669,7 +722,10 @@ fn main() {
                                     mouse_btn_held = 0;
                                     mouse_press_c = c;
                                     mouse_press_r = r;
-                                    input::encode_mouse(mouse_out, scr, 0, c, r, true);
+                                    mouse_last_px = -1;
+                                    mouse_last_py = -1;
+                                    send_mouse(mouse_out, scr, 0, ptr_x, ptr_y, sc, cfg.padding,
+                                               ffi::font_cell_width(), ffi::font_cell_height(), title_h, mods, true);
                                     if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                                 }
                             }
@@ -696,14 +752,16 @@ fn main() {
                                 }
                             } else if mouse_btn_held == 0 {
                                 mouse_btn_held = -1;
-                                input::encode_mouse(mouse_out, scr, 0, c, r, false);
+                                send_mouse(mouse_out, scr, 0, ptr_x, ptr_y, sc, cfg.padding,
+                                           ffi::font_cell_width(), ffi::font_cell_height(), title_h, mods, false);
                                 if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                                 if scr.st.sel_active {
                                     scr.st.sel_active = false;
                                     screen::mark_all_dirty(scr);
                                 }
                             } else if scr.st.mouse_mode != 0 && !shift {
-                                input::encode_mouse(mouse_out, scr, 0, c, r, false);
+                                send_mouse(mouse_out, scr, 0, ptr_x, ptr_y, sc, cfg.padding,
+                                           ffi::font_cell_width(), ffi::font_cell_height(), title_h, mods, false);
                                 if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                             }
                         }
@@ -713,10 +771,13 @@ fn main() {
                                 mouse_btn_held = 1;
                                 mouse_press_c = c;
                                 mouse_press_r = r;
+                                mouse_last_px = -1;
+                                mouse_last_py = -1;
                             } else if mouse_btn_held == 1 {
                                 mouse_btn_held = -1;
                             }
-                            input::encode_mouse(mouse_out, scr, 1, c, r, pressed);
+                            send_mouse(mouse_out, scr, 1, ptr_x, ptr_y, sc, cfg.padding,
+                                       ffi::font_cell_width(), ffi::font_cell_height(), title_h, mods, pressed);
                             if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                         } else if pressed {
                             ffi::wl_primary_request();
@@ -727,10 +788,13 @@ fn main() {
                                 mouse_btn_held = 2;
                                 mouse_press_c = c;
                                 mouse_press_r = r;
+                                mouse_last_px = -1;
+                                mouse_last_py = -1;
                             } else if mouse_btn_held == 2 {
                                 mouse_btn_held = -1;
                             }
-                            input::encode_mouse(mouse_out, scr, 2, c, r, pressed);
+                            send_mouse(mouse_out, scr, 2, ptr_x, ptr_y, sc, cfg.padding,
+                                       ffi::font_cell_width(), ffi::font_cell_height(), title_h, mods, pressed);
                             if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                         } else if pressed {
                             drag_right = true;
@@ -766,7 +830,8 @@ fn main() {
                         let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
                                               ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                         let mbtn: i32 = if delta < 0 { 64 } else { 65 };
-                        input::encode_mouse(mouse_out, scr, mbtn, c, r, true);
+                        send_mouse(mouse_out, scr, mbtn, ptr_x, ptr_y, sc, cfg.padding,
+                                   ffi::font_cell_width(), ffi::font_cell_height(), title_h, mods, true);
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                     } else if !drag_left && !drag_right && scr.st.alt_screen && scr.st.alt_scroll_mode && !shift {
                         mouse_out.clear();
@@ -837,11 +902,11 @@ fn main() {
                         if sel_out.len > 0 { ffi::wl_primary_set(sel_out); }
                     } else if scr.st.mouse_mode != 0 {
                         // Tap emulates left click when client wants mouse events
-                        let c, r = px_to_cell(touch_start_x, touch_start_y, sc, cfg.padding,
-                                              ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
-                        input::encode_mouse(mouse_out, scr, 0, c, r, true);
+                        send_mouse(mouse_out, scr, 0, touch_start_x, touch_start_y, sc, cfg.padding,
+                                   ffi::font_cell_width(), ffi::font_cell_height(), title_h, 0, true);
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
-                        input::encode_mouse(mouse_out, scr, 0, c, r, false);
+                        send_mouse(mouse_out, scr, 0, touch_start_x, touch_start_y, sc, cfg.padding,
+                                   ffi::font_cell_width(), ffi::font_cell_height(), title_h, 0, false);
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                     }
                     touch_active = false;

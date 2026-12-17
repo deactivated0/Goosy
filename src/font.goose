@@ -25,7 +25,7 @@ extern "libc.so.6" {
 let CACHE_CAP: i32 = 4096;
 let ENTRY_SIZE: i64 = 64;
 let GLYPH_OFF: i64 = 16;
-let MAX_FALLBACK: i32 = 16;
+let MAX_FALLBACK: i32 = 32;
 let FT_LOAD_RENDER: i32 = 4;
 let FT_LOAD_COLOR: i32 = 1048576;
 let FT_PIXEL_MODE_BGRA: u8 = 7;
@@ -452,11 +452,14 @@ fn resize(size_pt: i32, dpi: i32) -> i32 {
                                g_size_pt, g_dpi, g_line_space,
                                g_cell_w, g_cell_h, g_baseline) { return -1; }
         if g_face_ui != 0 {
+            apply_size(g_face_ui, 10, g_dpi, g_ui_cell_h);
             compute_metrics(g_face_ui, 0, g_ui_cell_w, g_ui_cell_h, g_ui_baseline);
         } else {
             g_ui_fast = direct_metrics_ttf("/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
                                            10, g_dpi, 0, g_ui_cell_w, g_ui_cell_h, g_ui_baseline);
         }
+        // Metric changes invalidate every cached raster and embedded ASCII pointer.
+        clear_cache();
         g_gen += 1;
         return 0;
     }
@@ -493,6 +496,8 @@ fn clear_cache() {
         i += 1;
     }
     if g_ascii != 0 { let _ = memset_c(g_ascii, 0, 128 * 4 * 8); }
+    if g_lig_bmp != 0 { free(g_lig_bmp); g_lig_bmp = 0; }
+    if g_lig != 0 { let _ = memset_c(g_lig, 0, 64); }
 }
 
 fn cell_width() -> i32 { return g_cell_w; }
@@ -519,6 +524,25 @@ fn try_fallback_name(name: const u8[:], cp: u32) -> u64 {
     let _ = ft::FT_Done_Face(f);
     return 0;
 }
+fn try_fallback_fc(cp: u32) -> u64 {
+    if g_ft == 0 || g_fb_count >= MAX_FALLBACK { return 0; }
+    ensure_fc();
+    if !g_fc_init { return 0; }
+    let file = fc::match_charset_file(cp);
+    if file == 0 { return 0; }
+    var f: u64 = 0;
+    let r = ft::FT_New_Face(g_ft, file, 0, f);
+    fc::str_free(file);
+    if r != 0 || f == 0 { return 0; }
+    apply_size(f, g_size_pt, g_dpi, g_cell_h);
+    if ft::FT_Get_Char_Index(f, cp) == 0 {
+        let _ = ft::FT_Done_Face(f);
+        return 0;
+    }
+    sys::wr_u64(g_fb, (g_fb_count as i64) * 8, f);
+    g_fb_count += 1;
+    return f;
+}
 fn find_fallback(cp: u32) -> u64 {
     var i: i32 = 0;
     while i < g_fb_count {
@@ -527,6 +551,8 @@ fn find_fallback(cp: u32) -> u64 {
         i += 1;
     }
     if g_fb_count >= MAX_FALLBACK { return 0; }
+    let f0 = try_fallback_fc(cp);
+    if f0 != 0 { return f0; }
     let f1 = try_fallback_name("Noto Sans", cp);
     if f1 != 0 { return f1; }
     let f2 = try_fallback_name("DejaVu Sans", cp);

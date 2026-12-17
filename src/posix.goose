@@ -556,7 +556,7 @@ fn pty_spawn(shell_override: const u8[:], term_env: const u8[:], cols: i32, rows
     let env_prog = sys::cstr_alloc("TERM_PROGRAM");
     let env_goosy = sys::cstr_alloc("goosy");
     let env_ver = sys::cstr_alloc("TERM_PROGRAM_VERSION");
-    let env_020 = sys::cstr_alloc("2.0.0");
+    let env_020 = sys::cstr_alloc("2.0.1");
 
     // Resolve cwd path in parent
     parse_cmdline_if_needed();
