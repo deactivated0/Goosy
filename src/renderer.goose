@@ -16,6 +16,48 @@ let BTN_MIN: i32   = 1;
 let BTN_MAX: i32   = 2;
 let BTN_CLOSE: i32 = 3;
 
+// Per-cell "buffer may contain non-black pixels" bitmap. Fresh wl_shm pages are
+// zero (opaque black), so blank default-background cells need no clear or fill.
+// This keeps idle RSS/PSS low by touching only cells that ever drew content.
+let PAINT_MAX_CELLS: i32 = 512 * 256;
+var g_painted: u8[16384] = [0; 16384];
+var g_paint_cols: i32 = -1;
+var g_paint_rows: i32 = -1;
+
+fn paint_prepare(cols: i32, rows: i32) {
+    if cols == g_paint_cols && rows == g_paint_rows { return; }
+    if g_paint_cols >= 0 {
+        var i: i64 = 0;
+        while i < 16384 { g_painted[i] = 0; i += 1; }
+    }
+    g_paint_cols = cols;
+    g_paint_rows = rows;
+}
+inline fn paint_get(row: i32, col: i32, cols: i32) -> bool {
+    if row < 0 || row > g_paint_rows || col < 0 || col >= cols { return false; }
+    let idx = (row as i64) * (cols as i64) + (col as i64);
+    if idx < 0 || idx >= PAINT_MAX_CELLS { return false; }
+    let byte_i = (idx >> 3) as i64;
+    let bit = (idx & 7) as u8;
+    return ((g_painted[byte_i] >> bit) & 1) != 0;
+}
+inline fn paint_set(row: i32, col: i32, cols: i32) {
+    if row < 0 || row >= g_paint_rows || col < 0 || col >= cols { return; }
+    let idx = (row as i64) * (cols as i64) + (col as i64);
+    if idx < 0 || idx >= PAINT_MAX_CELLS { return; }
+    let byte_i = (idx >> 3) as i64;
+    let bit = (idx & 7) as u8;
+    g_painted[byte_i] = g_painted[byte_i] | ((1 as u8) << bit);
+}
+inline fn paint_clear(row: i32, col: i32, cols: i32) {
+    if row < 0 || row >= g_paint_rows || col < 0 || col >= cols { return; }
+    let idx = (row as i64) * (cols as i64) + (col as i64);
+    if idx < 0 || idx >= PAINT_MAX_CELLS { return; }
+    let byte_i = (idx >> 3) as i64;
+    let bit = (idx & 7) as u8;
+    g_painted[byte_i] = g_painted[byte_i] & (0xFF ^ ((1 as u8) << bit));
+}
+
 fn draw_overlay_bar(top_y: i32, pad_px: i32, row: i32, cols: i32, cell_w: i32, cell_h: i32,
                     prefix: const u8[:], body: const u8[:], fg: u32, bg: u32) {
     let py = top_y + pad_px + row * cell_h;
@@ -23,15 +65,18 @@ fn draw_overlay_bar(top_y: i32, pad_px: i32, row: i32, cols: i32, cell_w: i32, c
     for i in 0..prefix.len {
         if col >= cols { break; }
         ffi::render_cell(pad_px + col * cell_w, py, cell_w, cell_h, prefix[i], fg, bg, screen::ATTR_BOLD, 1);
+        paint_set(row, col, cols);
         col += 1;
     }
     for i in 0..body.len {
         if col >= cols { break; }
         ffi::render_cell(pad_px + col * cell_w, py, cell_w, cell_h, body[i], fg, bg, 0, 1);
+        paint_set(row, col, cols);
         col += 1;
     }
     while col < cols {
         ffi::render_cell(pad_px + col * cell_w, py, cell_w, cell_h, 0x20, fg, bg, 0, 1);
+        paint_set(row, col, cols);
         col += 1;
     }
 }
@@ -48,14 +93,17 @@ fn draw_url_labels(m: modes::ModeState&, top_y: i32, pad_px: i32, cols: i32, cel
             if col >= cols { break; }
             ffi::render_cell(pad_px + col * cell_w, py, cell_w, cell_h,
                              u.label[k], lbl_fg, lbl_bg, screen::ATTR_BOLD, 1);
+            paint_set(u.row, col, cols);
             col += 1;
         }
         if m.url_show_text && col < cols {
             ffi::render_cell(pad_px + col * cell_w, py, cell_w, cell_h, ':', lbl_fg, lbl_bg, 0, 1);
+            paint_set(u.row, col, cols);
             col += 1;
             for k in 0..url.len {
                 if col >= cols { break; }
                 ffi::render_cell(pad_px + col * cell_w, py, cell_w, cell_h, url[k], lbl_fg, lbl_bg, 0, 1);
+                paint_set(u.row, col, cols);
                 col += 1;
             }
         }
@@ -207,6 +255,7 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
     }
     guard any_dirty else { return; }
     guard ffi::wl_frame_ready() else { return; }
+    screen::prepare_render(s);
     guard ffi::render_begin(cfg.palette.bg) == 0 else { return; }
 
     let pad_px = cfg.padding * scale;
@@ -215,8 +264,14 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
     let win_w  = ffi::wl_width() * scale;
     let win_h  = ffi::wl_height() * scale;
 
+    paint_prepare(s.st.cols, s.st.rows);
+    let black_bg = (cfg.palette.bg == 0);
     if is_full {
-        ffi::render_fill_rect(0, title_h, win_w, win_h - title_h, cfg.palette.bg);
+        if !black_bg {
+            ffi::render_fill_rect(0, title_h, win_w, win_h - title_h, cfg.palette.bg);
+        }
+        // Untouched wl_shm pages are already opaque black; padding never holds
+        // content, and cells are cleared per painted bit below.
     }
 
     if is_csd && (is_full || s.st.title_dirty) {
@@ -234,15 +289,6 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
         if !row_dirty { continue; }
 
         let py = title_h + pad_px + row * cell_h;
-        if !is_full {
-            if pad_px > 0 {
-                ffi::render_fill_rect(0, py, pad_px, cell_h, cfg.palette.bg);
-            }
-            let right_x = pad_px + s.st.cols * cell_w;
-            if right_x < win_w {
-                ffi::render_fill_rect(right_x, py, win_w - right_x, cell_h, cfg.palette.bg);
-            }
-        }
         let phys_r = if is_live { screen::phys_row(s, row) } else { 0 };
         let row_base = (phys_r as i64) * s.st.cols;
 
@@ -254,21 +300,32 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
             if (cell.attrs & screen::ATTR_HIDDEN) != 0  { bg = cell.bg; }
             if sel_active && screen::is_selected(s, col, row) { bg = cfg.palette.selection_bg; }
 
-            let start_col = col;
-            col += 1;
-            while col < s.st.cols {
-                let next_cell = if is_live { screen::pc_unpack(s.cells[row_base + col]) } else { screen::visible_cell(s, col, row) };
-                var next_bg = next_cell.bg;
-                if (next_cell.attrs & screen::ATTR_INVERSE) != 0 { next_bg = next_cell.fg; }
-                if (next_cell.attrs & screen::ATTR_HIDDEN) != 0  { next_bg = next_cell.bg; }
-                if sel_active && screen::is_selected(s, col, row) { next_bg = cfg.palette.selection_bg; }
-                if next_bg != bg { break; }
+            if !black_bg || bg != cfg.palette.bg || paint_get(row, col, s.st.cols) {
+                let start_col = col;
+                col += 1;
+                while col < s.st.cols {
+                    let next_cell = if is_live { screen::pc_unpack(s.cells[row_base + col]) } else { screen::visible_cell(s, col, row) };
+                    var next_bg = next_cell.bg;
+                    if (next_cell.attrs & screen::ATTR_INVERSE) != 0 { next_bg = next_cell.fg; }
+                    if (next_cell.attrs & screen::ATTR_HIDDEN) != 0  { next_bg = next_cell.bg; }
+                    if sel_active && screen::is_selected(s, col, row) { next_bg = cfg.palette.selection_bg; }
+                    if next_bg != bg { break; }
+                    if black_bg && next_bg == cfg.palette.bg && !paint_get(row, col, s.st.cols) { break; }
+                    col += 1;
+                }
+
+                let bx = pad_px + start_col * cell_w;
+                let bw = (col - start_col) * cell_w;
+                ffi::render_fill_rect(bx, py, bw, cell_h, bg);
+                var c0 = start_col;
+                while c0 < col {
+                    if bg == cfg.palette.bg { paint_clear(row, c0, s.st.cols); }
+                    else { paint_set(row, c0, s.st.cols); }
+                    c0 += 1;
+                }
+            } else {
                 col += 1;
             }
-
-            let bx = pad_px + start_col * cell_w;
-            let bw = (col - start_col) * cell_w;
-            ffi::render_fill_rect(bx, py, bw, cell_h, bg);
         }
     }
 
@@ -295,9 +352,15 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
                 bg = cfg.palette.selection_bg;
             }
 
-            let px = pad_px + col * cell_w;
-            let span: i32 = if cell.width == 2 { 2 } else { 1 };
-            ffi::render_cell_ext(px, py, cell_w, cell_h, cell.cp, cell.combining, fg, 0xFFFFFFFF, cell.attrs, span, cell.ul_style, cell.ul_color);
+            let visible = cell.cp > 0x20 || cell.ul_style != 0 ||
+                          (cell.attrs & (screen::ATTR_UNDERLINE | screen::ATTR_STRIKE)) != 0;
+            if visible {
+                let px = pad_px + col * cell_w;
+                let span: i32 = if cell.width == 2 { 2 } else { 1 };
+                ffi::render_cell_ext(px, py, cell_w, cell_h, cell.cp, cell.combining, fg, 0xFFFFFFFF, cell.attrs, span, cell.ul_style, cell.ul_color);
+                paint_set(row, col, s.st.cols);
+                if span == 2 && col + 1 < s.st.cols { paint_set(row, col + 1, s.st.cols); }
+            }
         }
     }
 
@@ -323,8 +386,11 @@ fn draw_frame(s: screen::Screen&, cfg: config::Config&, m: modes::ModeState&,
             let cp = if cell.cp > 0x20 { cell.cp } else { 0 };
             let span: i32 = if cell.width == 2 { 2 } else { 1 };
             ffi::render_cell(cx_px, cy_px, cell_w, cell_h, cp, cfg.palette.bg, cfg.palette.cursor, 0, span);
+            paint_set(s.st.cy, s.st.cx, s.st.cols);
+            if span == 2 && s.st.cx + 1 < s.st.cols { paint_set(s.st.cy, s.st.cx + 1, s.st.cols); }
         } else {
             ffi::render_cursor(cx_px, cy_px, cell_w, cell_h, cfg.palette.cursor, style);
+            paint_set(s.st.cy, s.st.cx, s.st.cols);
         }
     }
 

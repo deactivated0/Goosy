@@ -173,6 +173,79 @@ fn apply_sgr(p: Parser&, s: screen::Screen&, pal: colors::Palette&) {
     }
 }
 
+inline fn parse_num(data: const u8[:], start: i64) -> i64, i32 {
+    var j = start;
+    var v: i32 = 0;
+    var any = false;
+    if j >= 0 {
+        while j + 1 < data.len {
+            let c0 = data[j];
+            let d0 = c0 - '0';
+            if d0 > 9 { break; }
+            let c1 = data[j + 1];
+            let d1 = c1 - '0';
+            if d1 > 9 {
+                if v < 100000 { v = v * 10 + d0; }
+                any = true;
+                j += 1;
+                break;
+            }
+            if v < 100000 { v = v * 100 + (d0 as i32) * 10 + d1; }
+            any = true;
+            j += 2;
+        }
+        if j < data.len {
+            let c2 = data[j];
+            let d2 = c2 - '0';
+            if d2 <= 9 {
+                if v < 100000 { v = v * 10 + d2; }
+                any = true;
+                j += 1;
+            }
+        }
+    }
+    return j, if any { v } else { -1 };
+}
+
+inline fn apply_sgr1(s: screen::Screen&, pal: colors::Palette&, code: i32) {
+    match code {
+        0 => {
+            s.st.cur_fg = pal.fg; s.st.cur_bg = pal.bg; s.st.cur_attrs = 0;
+            s.st.cur_ul_style = screen::UL_NONE; s.st.cur_ul_color = 0;
+        },
+        1 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_BOLD; },
+        2 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_DIM; },
+        3 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_ITALIC; },
+        4 => {
+            s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_UNDERLINE;
+            s.st.cur_ul_style = screen::UL_SINGLE;
+        },
+        5, 6 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_BLINK; },
+        7 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_INVERSE; },
+        8 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_HIDDEN; },
+        9 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_STRIKE; },
+        22 => { s.st.cur_attrs = s.st.cur_attrs & ~(screen::ATTR_BOLD | screen::ATTR_DIM); },
+        23 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_ITALIC; },
+        24 => {
+            s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_UNDERLINE;
+            s.st.cur_ul_style = screen::UL_NONE;
+            s.st.cur_ul_color = 0;
+        },
+        25 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_BLINK; },
+        27 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_INVERSE; },
+        28 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_HIDDEN; },
+        29 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_STRIKE; },
+        30..38 => { s.st.cur_fg = pal.ansi[code - 30]; },
+        39 => { s.st.cur_fg = pal.fg; },
+        40..48 => { s.st.cur_bg = pal.ansi[code - 40]; },
+        49 => { s.st.cur_bg = pal.bg; },
+        59 => { s.st.cur_ul_color = 0; },
+        90..98 => { s.st.cur_fg = pal.ansi[code - 90 + 8]; },
+        100..108 => { s.st.cur_bg = pal.ansi[code - 100 + 8]; },
+        _ => {},
+    }
+}
+
 fn apply_dec_private_mode(s: screen::Screen&, mode: i32, enable: bool) {
     match mode {
         1 => { s.st.app_cursor = enable; },
@@ -714,8 +787,163 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                 cell_tmpl.attrs == 0 && cell_tmpl.ul_style == 0 && cell_tmpl.ul_color == 0 && cell_tmpl.link_id == 0 &&
                 cell_tmpl.fg == s.st.default_fg && cell_tmpl.bg == s.st.default_bg;
             var row_plain = cur_pr >= 0 && cur_pr < s.plain_rows.len && s.plain_rows[cur_pr] != 0;
+            var row_blank_r = cur_pr >= 0 && cur_pr < s.row_blank.len && s.row_blank[cur_pr] != 0;
+            var tail_default = row_plain && !row_blank_r;
+            var style_dirty = false;
             while i < n {
                 let b = data[i];
+                if b == 0x1B && i + 2 < n && data[i + 1] == '[' {
+                    var sj = i + 2;
+                    var sok = false;
+                    var sfall = false;
+                    let old_fg = s.st.cur_fg; let old_bg = s.st.cur_bg;
+                    let old_attrs = s.st.cur_attrs; let old_ul_style = s.st.cur_ul_style;
+                    let old_ul_color = s.st.cur_ul_color;
+                    while sj < data.len {
+                        let nj, scur = parse_num(data, sj);
+                        if scur < 0 {
+                            if sj >= data.len { sfall = true; break; }
+                            let sep0 = data[sj]; // bce:elide
+                            if sep0 == 'm' {
+                                apply_sgr1(s, pal, 0);
+                                sj += 1; sok = true; break;
+                            }
+                            if sep0 == ';' {
+                                apply_sgr1(s, pal, 0);
+                                sj += 1; continue;
+                            }
+                            sfall = true; break;
+                        }
+                        sj = nj;
+                        if sj >= data.len { sfall = true; break; }
+                        let sep = data[sj]; // bce:elide
+                        if sep == 'm' {
+                            apply_sgr1(s, pal, scur);
+                            sj += 1; sok = true; break;
+                        }
+                        if sep == ':' {
+                            if scur == 4 && sj + 1 < data.len {
+                                let nj2, sub = parse_num(data, sj + 1);
+                                if sub >= 0 && nj2 < data.len && data[nj2] == 'm' && sub <= 5 {
+                                    if sub == 0 {
+                                        s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_UNDERLINE;
+                                        s.st.cur_ul_style = screen::UL_NONE;
+                                    } else {
+                                        s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_UNDERLINE;
+                                        s.st.cur_ul_style = sub as! u8;
+                                    }
+                                    sj = nj2 + 1; sok = true; break;
+                                }
+                            }
+                            sfall = true; break;
+                        }
+                        if sep != ';' { sfall = true; break; }
+                        sj += 1;
+                        if scur == 38 || scur == 48 || scur == 58 {
+                            let nt, styp = parse_num(data, sj);
+                            if styp < 0 { sfall = true; break; }
+                            sj = nt;
+                            if sj >= data.len || data[sj] != ';' { sfall = true; break; }
+                            sj += 1;
+                            if styp == 2 {
+                                let nr, vr = parse_num(data, sj);
+                                if vr < 0 || nr >= data.len || data[nr] != ';' { sfall = true; break; }
+                                let ng, vg = parse_num(data, nr + 1);
+                                if vg < 0 || ng >= data.len || data[ng] != ';' { sfall = true; break; }
+                                let nb, vb = parse_num(data, ng + 1);
+                                if vb < 0 || nb >= data.len { sfall = true; break; }
+                                let rgb = colors::pack_rgb(vr as u32, vg as u32, vb as u32);
+                                if scur == 38 { s.st.cur_fg = rgb; }
+                                else if scur == 48 { s.st.cur_bg = rgb; }
+                                else { s.st.cur_ul_color = rgb; }
+                                sj = nb;
+                                let after = data[sj]; // bce:elide
+                                if after == ';' { sj += 1; continue; }
+                                if after == 'm' { sj += 1; sok = true; break; }
+                                sfall = true; break;
+                            } else if styp == 5 {
+                                let ni, idx = parse_num(data, sj);
+                                if idx < 0 || ni >= data.len { sfall = true; break; }
+                                let rgb = colors::resolve_256(pal, idx);
+                                if scur == 38 { s.st.cur_fg = rgb; }
+                                else if scur == 48 { s.st.cur_bg = rgb; }
+                                else { s.st.cur_ul_color = rgb; }
+                                sj = ni;
+                                let after = data[sj]; // bce:elide
+                                if after == ';' { sj += 1; continue; }
+                                if after == 'm' { sj += 1; sok = true; break; }
+                                sfall = true; break;
+                            } else { sfall = true; break; }
+                        }
+                        apply_sgr1(s, pal, scur);
+                    }
+                    if sok {
+                        p.param_count = 0; p.cur_param = 0; p.has_param = false;
+                        p.next_is_sub = false; p.private_prefix = 0; p.intermediate = 0;
+                        i = sj;
+                        style_dirty = true;
+                        continue;
+                    }
+                    if sfall {
+                        s.st.cur_fg = old_fg; s.st.cur_bg = old_bg;
+                        s.st.cur_attrs = old_attrs; s.st.cur_ul_style = old_ul_style;
+                        s.st.cur_ul_color = old_ul_color;
+                        break;
+                    }
+                }
+                if b == 0x7F {
+                    i += 1;
+                    continue;
+                }
+                if b >= 0x80 {
+                    var need: i64 = 0;
+                    var cp: u32 = 0;
+                    if (b & 0xE0) == 0xC0 {
+                        if b < 0xC2 { break; }
+                        need = 1; cp = (b & 0x1F) as u32;
+                    } else if (b & 0xF0) == 0xE0 {
+                        need = 2; cp = (b & 0x0F) as u32;
+                    } else if (b & 0xF8) == 0xF0 {
+                        if b >= 0xF5 { break; }
+                        need = 3; cp = (b & 0x07) as u32;
+                    } else {
+                        break;
+                    }
+                    if i + need >= n { break; }
+                    var k2: i64 = 1;
+                    var valid = true;
+                    while k2 <= need {
+                        let cb = data[i + k2];
+                        if (cb & 0xC0) != 0x80 { valid = false; break; }
+                        cp = (cp << 6) | ((cb & 0x3F) as u32);
+                        k2 += 1;
+                    }
+                    if !valid { break; }
+                    if (need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) ||
+                       (need == 3 && cp < 0x10000) || cp > 0x10FFFF ||
+                       (cp >= 0xD800 && cp <= 0xDFFF) {
+                        break;
+                    }
+                    s.st.cx = cx;
+                    s.st.wrap_pending = wrap;
+                    let w = utf8::cell_width(cp);
+                    if w > 0 {
+                        last_ch = cp;
+                        p.last_char = cp;
+                    }
+                    screen::put_codepoint(s, cp);
+                    cx = s.st.cx;
+                    wrap = s.st.wrap_pending;
+                    cur_live = s.st.cy;
+                    cur_pr = screen::phys_row(s, s.st.cy);
+                    cur_base = (cur_pr as i64) * cols;
+                    row_marked = false;
+                    row_plain = cur_pr >= 0 && cur_pr < s.plain_rows.len && s.plain_rows[cur_pr] != 0;
+                    row_blank_r = cur_pr >= 0 && cur_pr < s.row_blank.len && s.row_blank[cur_pr] != 0;
+                    tail_default = row_plain && !row_blank_r;
+                    i += need + 1;
+                    continue;
+                }
                 if b >= 0x20 && b < 0x7F {
                     if wrap {
                         wrap = false;
@@ -728,6 +956,8 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                             cur_base = (cur_pr as i64) * cols;
                             row_marked = false;
                             row_plain = cur_pr >= 0 && cur_pr < s.plain_rows.len && s.plain_rows[cur_pr] != 0;
+                            row_blank_r = cur_pr >= 0 && cur_pr < s.row_blank.len && s.row_blank[cur_pr] != 0;
+                            tail_default = row_plain && !row_blank_r;
                         }
                     }
                     if !row_marked {
@@ -741,38 +971,142 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                     var run = n - i;
                     let room = cols - cx;
                     if run > room { run = room; }
+                    if style_dirty {
+                        cell_tmpl.fg = s.st.cur_fg; cell_tmpl.bg = s.st.cur_bg;
+                        cell_tmpl.attrs = s.st.cur_attrs;
+                        cell_tmpl.ul_style = s.st.cur_ul_style; cell_tmpl.ul_color = s.st.cur_ul_color;
+                        cell_tmpl.link_id = s.st.cur_link_id;
+                        cell_pc = screen::pc_from_cell(cell_tmpl);
+                        default_style = cell_tmpl.attrs == 0 && cell_tmpl.ul_style == 0 && cell_tmpl.ul_color == 0 && cell_tmpl.link_id == 0 &&
+                            cell_tmpl.fg == s.st.default_fg && cell_tmpl.bg == s.st.default_bg;
+                        style_dirty = false;
+                    }
                     var k: i64 = 0;
                     if row_plain && default_style {
+                        if row_blank_r && cx != 0 {
+                            screen::materialize_row(s, cur_pr);
+                            row_blank_r = false;
+                            tail_default = true;
+                        }
                         let chunk = data[i..(i + run)];
                         let row = s.cells[(cur_base + cx)..(cur_base + cx + run)];
-                        let lim = if chunk.len < row.len { chunk.len } else { row.len };
                         var kk: i64 = 0;
-                        while kk < lim {
-                            let c = chunk[kk];
-                            if c < 0x20 || c >= 0x7F { break; }
-                            row[kk].w0 = 0x00200000 | (c as u32);
-                            kk += 1;
+                        let stale_plain = row_blank_r && cur_pr >= 0 && cur_pr < s.row_blank.len && s.row_blank[cur_pr] == 1;
+                        if row_blank_r && !stale_plain {
+                            let def_pc = screen::blank_pcell(s);
+                            while kk < chunk.len && kk < row.len {
+                                let c = chunk[kk];
+                                if c < 0x20 || c >= 0x7F { break; }
+                                var cc = def_pc;
+                                cc.w0 = 0x00200000 | (c as u32);
+                                row[kk] = cc;
+                                kk += 1;
+                            }
+                        } else {
+                            while kk < chunk.len && kk < row.len {
+                                let c = chunk[kk];
+                                if c < 0x20 || c >= 0x7F { break; }
+                                row[kk].w0 = 0x00200000 | (c as u32);
+                                kk += 1;
+                            }
                         }
-                        if kk > 0 { last_ch = chunk[kk - 1] as u32; }
+                        if kk > 0 {
+                            if row_blank_r {
+                                var su = if cur_pr < s.row_used.len { s.row_used[cur_pr] as i32 } else { 0 };
+                                if su > cols { su = cols; }
+                                if (kk as i32) < su {
+                                    if stale_plain {
+                                        var t = kk as i32;
+                                        while t < su {
+                                            s.cells[cur_base + (t as i64)].w0 = 0x00200020;
+                                            t += 1;
+                                        }
+                                    } else {
+                                        screen::cells_fill(s.cells[..], cur_base + kk, (su as i64) - kk, s.st.default_fg, s.st.default_bg);
+                                    }
+                                }
+                                s.row_blank[cur_pr] = 0;
+                                row_blank_r = false;
+                                tail_default = true;
+                                if cur_pr < s.row_used.len { s.row_used[cur_pr] = (cx + (kk as i32)) as u16; }
+                            } else if cur_pr < s.row_used.len {
+                                let newu = cx + (kk as i32);
+                                if newu > (s.row_used[cur_pr] as i32) { s.row_used[cur_pr] = newu as u16; }
+                            }
+                            last_ch = chunk[kk - 1] as u32;
+                        }
                         k = kk;
                     } else {
+                        var was_blank = false;
+                        let stale_plain = row_blank_r && cur_pr >= 0 && cur_pr < s.row_blank.len && s.row_blank[cur_pr] == 1;
+                        if row_blank_r {
+                            if cx != 0 {
+                                screen::materialize_row(s, cur_pr);
+                                row_blank_r = false;
+                                tail_default = true;
+                            } else {
+                                was_blank = true;
+                            }
+                        }
                         let chunk = data[i..(i + run)];
                         let row = s.cells[(cur_base + cx)..(cur_base + cx + run)];
-                        let lim = if chunk.len < row.len { chunk.len } else { row.len };
-                        while k < lim {
-                            let c = chunk[k];
-                            if c < 0x20 || c >= 0x7F { break; }
-                            if has_wide && !row_plain {
+                        let w0_base = cell_pc.w0 & 0xFFE00000;
+                        if default_style && (tail_default || stale_plain) {
+                            while k < chunk.len && k < row.len {
+                                let c = chunk[k];
+                                if c < 0x20 || c >= 0x7F { break; }
+                                row[k].w0 = 0x00200000 | (c as u32);
+                                k += 1;
+                            }
+                        } else if has_wide && !row_plain {
+                            while k < chunk.len && k < row.len {
+                                let c = chunk[k];
+                                if c < 0x20 || c >= 0x7F { break; }
                                 let old_cell = row[k];
                                 if screen::pc_flags(old_cell) != 0 || screen::pc_width(old_cell) == 2 {
                                     screen::clean_wide_boundary(s, cur_base, cx + (k as i32));
                                 }
+                                var cc = cell_pc;
+                                cc.w0 = w0_base | (c as u32);
+                                row[k] = cc;
+                                k += 1;
                             }
-                            cell_pc.w0 = (cell_pc.w0 & 0xFFE00000) | (c as u32);
-                            row[k] = cell_pc;
-                            k += 1;
+                        } else {
+                            while k < chunk.len && k < row.len {
+                                let c = chunk[k];
+                                if c < 0x20 || c >= 0x7F { break; }
+                                var cc = cell_pc;
+                                cc.w0 = w0_base | (c as u32);
+                                row[k] = cc;
+                                k += 1;
+                            }
                         }
-                        if k > 0 { last_ch = chunk[k - 1] as u32; }
+                        if k > 0 {
+                            if was_blank {
+                                var su = if cur_pr < s.row_used.len { s.row_used[cur_pr] as i32 } else { 0 };
+                                if su > cols { su = cols; }
+                                let endc = cx + (k as i32);
+                                if endc < su {
+                                    if stale_plain {
+                                        var t = endc;
+                                        while t < su {
+                                            s.cells[cur_base + (t as i64)].w0 = 0x00200020;
+                                            t += 1;
+                                        }
+                                    } else {
+                                        screen::cells_fill(s.cells[..], cur_base + endc, (su - endc) as i64, s.st.default_fg, s.st.default_bg);
+                                    }
+                                }
+                                s.row_blank[cur_pr] = 0;
+                                row_blank_r = false;
+                                tail_default = true;
+                                if cur_pr < s.row_used.len { s.row_used[cur_pr] = endc as u16; }
+                            } else if cur_pr < s.row_used.len {
+                                let newu = cx + (k as i32);
+                                if newu > (s.row_used[cur_pr] as i32) { s.row_used[cur_pr] = newu as u16; }
+                            }
+                            last_ch = chunk[k - 1] as u32;
+                        }
                         if row_plain && k > 0 {
                             row_plain = false;
                             if cur_pr >= 0 && cur_pr < s.plain_rows.len { s.plain_rows[cur_pr] = 0; }
@@ -801,6 +1135,8 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
                     cur_base = (cur_pr as i64) * cols;
                     row_marked = false;
                     row_plain = cur_pr >= 0 && cur_pr < s.plain_rows.len && s.plain_rows[cur_pr] != 0;
+                    row_blank_r = cur_pr >= 0 && cur_pr < s.row_blank.len && s.row_blank[cur_pr] != 0;
+                    tail_default = row_plain && !row_blank_r;
                     continue;
                 }
                 break;
@@ -809,153 +1145,6 @@ fn feed_slice(p: Parser&, s: screen::Screen&, pal: colors::Palette&, data: const
             s.st.wrap_pending = wrap;
             p.last_char = last_ch;
             if i > start_i { continue; }
-        }
-
-        // Fast-path for simple SGR CSI sequences: ESC [ digits/;/: m
-        if p.state == ST_GROUND && p.utf8_dec.expected == 0 && data[i] == 0x1B &&
-           i + 1 < n && data[i + 1] == '[' {
-            var j = i + 2;
-            var cnt: i32 = 0;
-            var cur: i32 = 0;
-            var hp = false;
-            var nsub = false;
-            var ok = false;
-            while j < n {
-                let ch = data[j]; // bce:elide
-                if ch >= '0' && ch <= '9' {
-                    hp = true;
-                    if cur < 100000 { cur = cur * 10 + (ch - '0') as i32; }
-                    j += 1;
-                } else if ch == ';' || ch == ':' {
-                    if cnt < MAX_PARAMS {
-                        p.params[cnt] = cur;
-                        p.is_subparam[cnt] = nsub;
-                        cnt += 1;
-                    }
-                    cur = 0;
-                    hp = false;
-                    nsub = (ch == ':');
-                    j += 1;
-                } else if ch == 'm' {
-                    if hp && cnt < MAX_PARAMS {
-                        p.params[cnt] = cur;
-                        p.is_subparam[cnt] = nsub;
-                        cnt += 1;
-                    }
-                    p.param_count = cnt;
-                    p.cur_param = 0;
-                    p.has_param = false;
-                    p.next_is_sub = false;
-                    p.private_prefix = 0;
-                    p.intermediate = 0;
-                    {
-
-    if p.param_count == 0 {
-        s.st.cur_fg = pal.fg; s.st.cur_bg = pal.bg; s.st.cur_attrs = 0;
-        s.st.cur_ul_style = screen::UL_NONE; s.st.cur_ul_color = 0;
-        return;
-    }
-
-    var sgi: i32 = 0;
-    while sgi < p.param_count {
-        let code = p.params[sgi];
-        match code {
-            0 => {
-                s.st.cur_fg = pal.fg; s.st.cur_bg = pal.bg; s.st.cur_attrs = 0;
-                s.st.cur_ul_style = screen::UL_NONE; s.st.cur_ul_color = 0;
-            },
-            1 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_BOLD; },
-            2 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_DIM; },
-            3 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_ITALIC; },
-            4 => {
-                if sgi + 1 < p.param_count && p.is_subparam[sgi + 1] && (p.params[sgi + 1] >= 0 && p.params[sgi + 1] <= 5) {
-                    let sub = p.params[sgi + 1];
-                    if sub == 0 {
-                        s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_UNDERLINE;
-                        s.st.cur_ul_style = screen::UL_NONE;
-                    } else {
-                        s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_UNDERLINE;
-                        s.st.cur_ul_style = sub as! u8;
-                    }
-                    sgi += 1;
-                } else {
-                    s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_UNDERLINE;
-                    s.st.cur_ul_style = screen::UL_SINGLE;
-                }
-            },
-            5, 6 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_BLINK; },
-            7 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_INVERSE; },
-            8 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_HIDDEN; },
-            9 => { s.st.cur_attrs = s.st.cur_attrs | screen::ATTR_STRIKE; },
-            22 => { s.st.cur_attrs = s.st.cur_attrs & ~(screen::ATTR_BOLD | screen::ATTR_DIM); },
-            23 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_ITALIC; },
-            24 => {
-                s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_UNDERLINE;
-                s.st.cur_ul_style = screen::UL_NONE;
-                s.st.cur_ul_color = 0;
-            },
-            25 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_BLINK; },
-            27 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_INVERSE; },
-            28 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_HIDDEN; },
-            29 => { s.st.cur_attrs = s.st.cur_attrs & ~screen::ATTR_STRIKE; },
-            30..38 => { s.st.cur_fg = pal.ansi[code - 30]; },
-            39 => { s.st.cur_fg = pal.fg; },
-            40..48 => { s.st.cur_bg = pal.ansi[code - 40]; },
-            49 => { s.st.cur_bg = pal.bg; },
-            58 => {
-                if sgi + 2 < p.param_count && p.params[sgi + 1] == 5 {
-                    s.st.cur_ul_color = colors::resolve_256(pal, p.params[sgi + 2]);
-                    sgi += 2;
-                } else if sgi + 4 < p.param_count && p.params[sgi + 1] == 2 {
-                    if sgi + 5 < p.param_count && p.is_subparam[sgi + 1] && p.is_subparam[sgi + 2] {
-                        s.st.cur_ul_color = colors::pack_rgb(p.params[sgi + 3] as u32, p.params[sgi + 4] as u32, p.params[sgi + 5] as u32);
-                        sgi += 5;
-                    } else {
-                        s.st.cur_ul_color = colors::pack_rgb(p.params[sgi + 2] as u32, p.params[sgi + 3] as u32, p.params[sgi + 4] as u32);
-                        sgi += 4;
-                    }
-                }
-            },
-            59 => {
-                s.st.cur_ul_color = 0;
-            },
-            90..98 => { s.st.cur_fg = pal.ansi[code - 90 + 8]; },
-            100..108 => { s.st.cur_bg = pal.ansi[code - 100 + 8]; },
-            38, 48 => {
-                let is_fg = (code == 38);
-                if sgi + 2 < p.param_count && p.params[sgi + 1] == 5 {
-                    let rgb = colors::resolve_256(pal, p.params[sgi + 2]);
-                    if is_fg { s.st.cur_fg = rgb; } else { s.st.cur_bg = rgb; }
-                    sgi += 2;
-                } else if sgi + 4 < p.param_count && p.params[sgi + 1] == 2 {
-                    if sgi + 5 < p.param_count && p.is_subparam[sgi + 1] && p.is_subparam[sgi + 2] {
-                        let rgb = colors::pack_rgb(p.params[sgi + 3] as u32, p.params[sgi + 4] as u32, p.params[sgi + 5] as u32);
-                        if is_fg { s.st.cur_fg = rgb; } else { s.st.cur_bg = rgb; }
-                        sgi += 5;
-                    } else {
-                        let rgb = colors::pack_rgb(p.params[sgi + 2] as u32, p.params[sgi + 3] as u32, p.params[sgi + 4] as u32);
-                        if is_fg { s.st.cur_fg = rgb; } else { s.st.cur_bg = rgb; }
-                        sgi += 4;
-                    }
-                }
-            },
-            _ => {},
-        }
-        sgi += 1;
-    }
-
-                    }
-                    j += 1;
-                    ok = true;
-                    break;
-                } else {
-                    break;
-                }
-            }
-            if ok {
-                i = j;
-                continue;
-            }
         }
 
         // Fast-path for CRLF (\r\n) and LF (\n) in ST_GROUND

@@ -23,44 +23,69 @@ fn make_sample_sgr(len: i32) -> u8[>..] {
     return out;
 }
 
-fn main() {
+fn make_sample_tui(len: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    let line = "\x1b[48;5;236m\x1b[38;5;252m File  Edit  View  Search  Terminal  Help \x1b[0m\r\n\x1b[38;5;75m active.go \x1b[0m 12:34  status: \x1b[32mready\x1b[0m  cpu 12%  mem 34%  \x1b[7m[0]\x1b[0m\r\n";
+    let reps = len / (line.len as i32);
+    for _ in 0..reps {
+        out.append(line);
+    }
+    return out;
+}
+
+fn make_sample_unicode(len: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    let line = "\x1b[36m│\x1b[0m \x1b[32m✓\x1b[0m café résumé naïve 中文 日本語 한국어 \x1b[33m★\x1b[0m 😀 🚀 📋 ✅ │ ─ ┌ ┐ └ ┘ █ ▓ ▒ ░\r\n";
+    let reps = len / (line.len as i32);
+    for _ in 0..reps {
+        out.append(line);
+    }
+    return out;
+}
+
+fn ml(label: const u8[:], data: const u8[:], reps: i32) {
     var pal = colors::default_palette();
     var scr = screen::Screen { .. };
     screen::init(scr, 120, 40, pal.fg, pal.bg, 4000, 0);
     var par = parser::Parser { .. };
-
-    let plain_data = make_sample_text(500000); // 500 KB plain text
-    let sgr_data = make_sample_sgr(500000);     // 500 KB SGR text
-
-    // Warmup
-    parser::feed_slice(par, scr, pal, plain_data);
-
-    // Benchmark 1: Plain ASCII streaming throughput (5 MB)
+    parser::feed_slice(par, scr, pal, data);
     let t0 = ffi::time_monotonic_ns();
-    for _ in 0..10 {
-        parser::feed_slice(par, scr, pal, plain_data);
+    for _ in 0..reps {
+        parser::feed_slice(par, scr, pal, data);
     }
     let t1 = ffi::time_monotonic_ns();
-    let plain_ms = (t1 - t0) / 1000000;
+    let total = (data.len as i64) * (reps as i64);
+    let ns = if t1 > t0 { t1 - t0 } else { 1 };
+    let mbps = (total * 1000000000) / ns / 1000000;
+    // Validate terminal state after full processing.
+    let c = screen::visible_cell(scr, 0, 0);
+    let valid = scr.st.cols == 120 && scr.st.rows == 40 && c.cp != 0;
+    print(label, ": ", ns / 1000000, " ms (", mbps, " MB/s, ", if valid { 1 } else { 0 }, ")");
+}
 
-    // Benchmark 2: SGR & formatting escape sequence throughput (5 MB)
-    let t2 = ffi::time_monotonic_ns();
-    for _ in 0..10 {
-        parser::feed_slice(par, scr, pal, sgr_data);
-    }
-    let t3 = ffi::time_monotonic_ns();
-    let sgr_ms = (t3 - t2) / 1000000;
+fn main() {
+    let plain_data = make_sample_text(500000);
+    let sgr_data = make_sample_sgr(500000);
+    let tui_data = make_sample_tui(500000);
+    let uni_data = make_sample_unicode(500000);
 
-    // Benchmark 3: Screen scrolling (50,000 scroll operations)
+    print("BENCHMARK_RESULTS:");
+    ml("Plain throughput (5 MB)", plain_data[..], 10);
+    ml("ANSI-heavy SGR throughput (5 MB)", sgr_data[..], 10);
+    ml("Realistic TUI throughput (5 MB)", tui_data[..], 10);
+    ml("Unicode throughput (5 MB)", uni_data[..], 10);
+
+    var pal = colors::default_palette();
+    var scr = screen::Screen { .. };
+    screen::init(scr, 120, 40, pal.fg, pal.bg, 4000, 0);
     let t4 = ffi::time_monotonic_ns();
     for _ in 0..50000 {
         screen::scroll_up(scr, 0, scr.st.rows - 1, 1);
     }
     let t5 = ffi::time_monotonic_ns();
-    let scroll_ms = (t5 - t4) / 1000000;
-
-    print("BENCHMARK_RESULTS:");
-    print("Plain throughput (5 MB): ", plain_ms, " ms (", (5000000000 / (plain_ms * 1000000)), " MB/s)");
-    print("SGR throughput (5 MB):   ", sgr_ms, " ms (", (5000000000 / (sgr_ms * 1000000)), " MB/s)");
-    print("Scroll 50k lines:        ", scroll_ms, " ms (", (50000 * 1000 / scroll_ms), " lines/s)");
+    let s_ns = if t5 > t4 { t5 - t4 } else { 1 };
+    let s_lps = (50000 * 1000000000) / s_ns;
+    let c2 = screen::visible_cell(scr, 0, 0);
+    let s_valid = scr.st.cols == 120 && scr.st.rows == 40 && c2.cp == 0x20;
+    print("Scroll 50k lines: ", s_ns / 1000, " us (", s_lps, " lines/s, ", if s_valid { 1 } else { 0 }, ")");
 }

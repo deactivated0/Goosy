@@ -531,14 +531,22 @@ fn find_fallback(cp: u32) -> u64 {
     if f1 != 0 { return f1; }
     let f2 = try_fallback_name("DejaVu Sans", cp);
     if f2 != 0 { return f2; }
-    let f3 = try_fallback_name("Symbola", cp);
+    let f3 = try_fallback_name("Noto Sans Symbols", cp);
     if f3 != 0 { return f3; }
     let f4 = try_fallback_name("Noto Color Emoji", cp);
     if f4 != 0 { return f4; }
-    let f5 = try_fallback_name("Noto Sans Symbols", cp);
+    let f5 = try_fallback_name("Symbola", cp);
     if f5 != 0 { return f5; }
-    let f6 = try_fallback_name("Unifont", cp);
+    let f6 = try_fallback_name("MesloLGS Nerd Font Mono", cp);
     if f6 != 0 { return f6; }
+    let f7 = try_fallback_name("MesloLGM Nerd Font Mono", cp);
+    if f7 != 0 { return f7; }
+    let f8 = try_fallback_name("FantasqueSansM Nerd Font Mono", cp);
+    if f8 != 0 { return f8; }
+    let f9 = try_fallback_name("Font Awesome 7 Free", cp);
+    if f9 != 0 { return f9; }
+    let f10 = try_fallback_name("Unifont", cp);
+    if f10 != 0 { return f10; }
     return 0;
 }
 
@@ -812,7 +820,13 @@ fn get_glyph(cp: u32, style_flags: u8) -> u64 {
     let primary_face = face;
     var gid: u32 = 0;
     var flags: i32 = FT_LOAD_RENDER;
-    let prefer_emoji = cp >= 0x1F000 && cp <= 0x1FAFF;
+    let prefer_emoji = (cp >= 0x1F000 && cp <= 0x1FAFF) ||
+        (cp >= 0x2300 && cp <= 0x23FF) || (cp >= 0x2600 && cp <= 0x27BF) ||
+        (cp >= 0x2B00 && cp <= 0x2BFF) || cp == 0x203C || cp == 0x2049 ||
+        cp == 0x2122 || cp == 0x2139 || cp == 0x2194 || cp == 0x2195 ||
+        cp == 0x21A9 || cp == 0x21AA || cp == 0x2328 || cp == 0x23CF ||
+        cp == 0x24C2 || cp == 0x25B6 || cp == 0x25C0 || cp == 0x3030 ||
+        cp == 0x303D || cp == 0x3297 || cp == 0x3299;
     if prefer_emoji { ensure_emoji(); }
     if prefer_emoji && g_face_emoji != 0 {
         let eg = ft::FT_Get_Char_Index(g_face_emoji, cp);

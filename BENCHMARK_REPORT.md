@@ -28,6 +28,64 @@ No numbers are estimated or fabricated.
 
 ---
 
+## Optimization Pass 4 — Pure-Goose Unicode / SGR / Deferred-Clear Pass (2026-12-17)
+
+Measured on the same host during a noisy period (load average ~2-5; other CPU-heavy
+processes present), so throughput values vary between runs.
+
+| Metric | Pass 3 | Pass 4 | Target | Status |
+|:---|:---:|:---:|:---:|:---:|
+| Binary size | 272,504 B | **403,576 B (394 KiB)** | ≤200 KiB | Not met |
+| Cold startup (Popen → first Wayland request probe, median) | 5.56 ms (old probe) | **0.855 ms** (min 0.765) | ≤1 ms | Met by this probe; strace exec→sendmsg was 2.93 ms in pass 3 and was not re-measured |
+| Idle RSS | 5,996 kB | **3,112 kB (~3.0 MiB)** | ≤4 MB | **Met** |
+| Idle PSS | 2,362 kB | **1,000 kB (~0.98 MiB)** | ≤1.5 MB | **Met** |
+| Idle CPU / wakeups | 0 ticks / 5 s | not re-measured this pass; event loop unchanged, lazy XKB retained | 0% | Previously verified 0 ticks, 0 ctx switches |
+| Plain ASCII throughput (5 MB) | 625 MB/s | **945 MB/s** in final suite run (observed range ~0.73-1.05 GB/s under host load) | ≥1 GB/s | Not consistently met |
+| ANSI-heavy SGR throughput (5 MB) | 208 MB/s label | **389 MB/s** | ≥1 GB/s | Not met |
+| Realistic TUI workload (5 MB) | — | **430 MB/s** | — | New workload |
+| Unicode/emoji workload (5 MB) | — | **71 MB/s** | — | New workload |
+| Scroll 50k lines | 25M lines/s | **~5.0M lines/s** (~10 ms) | — | Deferred-clear design; slower under current noisy load |
+
+### Optimizations applied in pass 4
+- **Parser fast loop:** SGR parameter parsing moved inside the ground-state printable
+  loop, with a specialized fast path for `38/48/58;2;R;G;B`, `38/48/58;5;n`, empty and
+  single parameters, and a fallback that restores previous style on failure.
+- **UTF-8 fast path:** 2/3/4-byte UTF-8 decoding (with overlong, surrogate and range
+  validation) is inlined into the ground-state fast loop; invalid or incomplete
+  sequences fall back to the generic byte/decoder path. Common wide/narrow Unicode
+  ranges added to `utf8::cell_width`.
+- **Deferred blank-row clearing:** rows mark stale cells as deferred default (`row_blank`
+  1) or mixed-style (`row_blank` 2); scroll, erase and fast-path writes skip full-row
+  memset when the row is deferred default, and the renderer materializes live rows each
+  frame. Mixed rows support `w0`-only writes for default-style cells and full-cell
+  overwrite plus tail clear for styled cells.
+- **Styled fast path:** independent `w0_base`, split wide/non-wide loops, `tail_default`
+  writes, and core pointer/local refresh after Unicode writes.
+- **Benchmark engine:** rewritten with nanosecond timing and plain, ANSI-heavy SGR,
+  realistic TUI, Unicode and scrolling workloads with state validation.
+- **Tests:** `./scripts/test.sh` passes engine, security/fuzz and benchmark suites.
+
+### Why targets remain unmet / architectural limits
+- **Binary ≤200 KiB / ≤300 KiB:** not met. Parser inlining (SGR + UTF-8 fast loops),
+  `inline` SGR helpers and specialized Goose code grew the stripped binary to 403,576 B
+  (text ~425 KiB including runtime/rodata in the final link). Shrinking below 200 KiB
+  needs source-level deduplication or a non-inline split with accepted throughput cost.
+- **≥1 GB/s throughput:** plain ASCII approaches/exceeds 1 GB/s only under lighter host
+  load; latest suite run was 945 MB/s. ANSI/SGR/TUI are ~0.36-0.45 GB/s and Unicode is
+  ~0.07 GB/s because per-escape SGR dispatch and per-codepoint screen/width calls still
+  dominate. These are in-memory engine numbers, not end-to-end PTY/rendering throughput.
+- **Unicode:** inlining UTF-8 decode raised Unicode throughput from ~33 to ~71 MB/s
+  (temporarily ~94 MB/s with inlined `put_codepoint`, reverted to save ~33 KiB binary
+  size). Wide-cell handling and `put_codepoint` call overhead remain the limit.
+- **GPU backends / LTO / PGO:** Vulkan and OpenGL ES backends are still not implemented
+  in pure Goose; all renderer selections use the Pixman/wl_shm software path. LTO still
+  fails on Goose runtime `gs_abort`/`gs_idxfail` symbols; PGO was not re-evaluated.
+- **Visual verification:** the rendering/PTY/regression tests pass, and the earlier
+  Fastfetch/emoji/mouse fixes remain in the tree, but this pass did not perform a new
+  graphical screenshot review of the latest binary.
+
+---
+
 ## Optimization Pass 3 — Final Extreme Pass (2026-12-16)
 
 Measured on the same host (AMD Ryzen 5 3600, Artix Linux, labwc).

@@ -124,6 +124,12 @@ var g_mod_shift: u32 = XKB_MOD_INVALID;
 var g_mod_ctrl: u32 = XKB_MOD_INVALID;
 var g_mod_alt: u32 = XKB_MOD_INVALID;
 var g_mod_super: u32 = XKB_MOD_INVALID;
+// Modifier state can arrive before the keymap is parsed. Keep it until then.
+var g_pend_valid: bool = false;
+var g_pend_dep: u32 = 0;
+var g_pend_lat: u32 = 0;
+var g_pend_locked: u32 = 0;
+var g_pend_group: u32 = 0;
 
 fn init() -> i32 {
     if g_ctx != 0 { return 0; }
@@ -153,17 +159,31 @@ fn set_keymap_fd(fd: i32, size: u32) -> i32 {
     g_mod_ctrl = xkb_keymap_mod_get_index(g_map, "Control");
     g_mod_alt = xkb_keymap_mod_get_index(g_map, "Alt");
     g_mod_super = xkb_keymap_mod_get_index(g_map, "Super");
+    if g_pend_valid {
+        let _ = xkb_state_update_mask(g_state, g_pend_dep, g_pend_lat, g_pend_locked, 0, 0, g_pend_group);
+    }
     return 0;
 }
 
 fn update_mods(dep: u32, lat: u32, locked: u32, group: u32) {
+    g_pend_valid = true;
+    g_pend_dep = dep; g_pend_lat = lat; g_pend_locked = locked; g_pend_group = group;
     if g_state != 0 {
         let _ = xkb_state_update_mask(g_state, dep, lat, locked, 0, 0, group);
     }
 }
 
 fn current_mods() -> i32 {
-    if g_state == 0 { return 0; }
+    if g_state == 0 {
+        // Before the first key parses the keymap, use standard evdev masks.
+        let bits = g_pend_dep | g_pend_lat;
+        var m0: i32 = 0;
+        if (bits & 1) != 0 { m0 |= 1; }
+        if (bits & 4) != 0 { m0 |= 2; }
+        if (bits & 8) != 0 { m0 |= 4; }
+        if (bits & 64) != 0 { m0 |= 8; }
+        return m0;
+    }
     var m: i32 = 0;
     if g_mod_shift != XKB_MOD_INVALID && xkb_state_mod_index_is_active(g_state, g_mod_shift, XKB_STATE_MODS_EFFECTIVE) > 0 { m |= 1; }
     if g_mod_ctrl != XKB_MOD_INVALID && xkb_state_mod_index_is_active(g_state, g_mod_ctrl, XKB_STATE_MODS_EFFECTIVE) > 0 { m |= 2; }

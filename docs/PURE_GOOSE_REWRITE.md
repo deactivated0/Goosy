@@ -34,14 +34,15 @@ labwc, 1024×640 window):
 
 | Metric | Target | Result |
 |:---|---:|---:|
-| Binary size | ≤ 400 KB | **387,200 B** (378 KiB) |
-| Idle RSS | ≤ 7 MB | **~10.8 MB** (not met) |
-| Idle PSS | ≤ 3 MB | **~4.3 MB** (not met) |
-| Cold startup (exec → first Wayland request) | ≤ 2 ms | **5.56 ms median**, p95 7.92 ms (30 strace runs; not met) |
+| Binary size | ≤ 200 KiB | **403,576 B** (394 KiB; not met) |
+| Idle RSS | ≤ 4 MB | **3,112 kB (~3.0 MiB)** |
+| Idle PSS | ≤ 1.5 MB | **1,000 kB (~0.98 MiB)** |
+| Cold startup (Popen → first Wayland request) | ≤ 1 ms | **0.855 ms median**, min 0.765 ms; strace exec→sendmsg was 2.93 ms in an earlier pass |
 | Idle CPU | 0% | **0 ticks / 5 s, 0 wakeups** |
-| Plain throughput | ≥ 200 MB/s | **95 MB/s median** (90–102 heavy load; 119–142 light) |
-| SGR throughput | ≥ 200 MB/s | **88 MB/s median** (86–94 heavy load; 90–125 light; 6.0 MB actual payload) |
-| Scrollback | — | **1.70M lines/s** (1.32M–2.00M) |
+| Plain throughput (5 MB) | ≥ 1 GB/s | **945 MB/s** latest run (observed ~0.73–1.05 GB/s with host load) |
+| ANSI-heavy SGR throughput (5 MB) | ≥ 1 GB/s | **389 MB/s** (not met) |
+| Realistic TUI / Unicode workloads | — | **430 MB/s / 71 MB/s** |
+| Scroll 50k lines | — | **~5.0M lines/s** (~10 ms; noisy host) |
 
 ## Tests
 
@@ -52,7 +53,7 @@ labwc, 1024×640 window):
 2. `tests/test_security_goose.goose` — malformed escape streams, random fuzz input,
    malformed Sixel/Kitty/PNG decoding, scrollback bounds, URL validation, glyph-cache
    stress and fallback faces.
-3. `benchmarks/benchmark_engine.goose` — plain, SGR and scrollback throughput.
+3. `benchmarks/benchmark_engine.goose` — plain, ANSI-heavy SGR, realistic TUI, Unicode and scrolling throughput with validation.
 
 Additional manual smoke test: run Goosy under labwc, verify PTY shell, fastfetch,
 truecolor/Unicode rendering, and capture screenshots via `scripts/generate_screenshots.py`.
@@ -65,11 +66,13 @@ truecolor/Unicode rendering, and capture screenshots via `scripts/generate_scree
   remaining gap against the original port list.
 - **LTO/PGO**: an LTO link fails with undefined `gs_abort`/`gs_idxfail` from the Goose
   runtime; PGO was evaluated and not retained (no reliable gain at `-Os`). The wrapper
-  now builds with `-Os` + loop/SLP vectorization, `-march=native -fno-plt`, size linker
-  flags and a stripped executable (387,200 B).
+  builds with Clang `-Oz`, `-march=native -fno-plt`, size linker flags and a stripped
+  executable (403,576 B in the pass 4 build).
 - **Optimization pass**: parser/SGR fast paths, libc `memcpy` cell/scrollback bulk
   operations with a cached blank-row template, lazy HarfBuzz via libffi, and inlined hot
   screen helpers. See `CHANGELOG.md` and `BENCHMARK_REPORT.md` for measurements.
-- **Remaining targets**: startup ≤2 ms, idle RSS ≤7 MB, idle PSS ≤3 MB and throughput
-  ≥200 MB/s are not met; the dominant costs are dynamic library loading/FreeType startup,
-  the shared window buffer/shared libraries, and per-line scrollback+row clearing copies.
+- **Remaining targets**: binary ≤200 KiB and ≥1 GB/s throughput on ANSI/TUI/Unicode
+  workloads are not met. Idle RSS/PSS targets are met (~3.0 MiB / ~0.98 MiB), and the
+  Popen-to-first-request probe is ~0.86 ms; the strace exec-to-sendmsg figure was not
+  re-measured this pass. Unicode throughput is limited by per-codepoint width/screen
+  calls; SGR/TUI by escape parsing. Binary size grew with inlined parser fast paths.

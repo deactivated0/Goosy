@@ -11,11 +11,11 @@
   <a href="https://github.com/aardappel/goose"><img src="https://img.shields.io/badge/Language-Goose-orange.svg?style=flat-square" alt="Goose Language"></a>
   <img src="https://img.shields.io/badge/C-0%25%20handwritten-success.svg?style=flat-square" alt="100% Pure Goose">
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Wayland-informational.svg?style=flat-square" alt="Wayland Platform">
-  <img src="https://img.shields.io/badge/Binary%20Size-~266%20KB-success.svg?style=flat-square" alt="Binary Size ~266 KB">
-  <img src="https://img.shields.io/badge/Cold%20Start-2.93%20ms-success.svg?style=flat-square" alt="Cold Start 2.93 ms">
+  <img src="https://img.shields.io/badge/Binary%20Size-~394%20KB-success.svg?style=flat-square" alt="Binary Size ~394 KB">
+  <img src="https://img.shields.io/badge/Cold%20Start-0.86%20ms-success.svg?style=flat-square" alt="Cold Start 0.86 ms probe">
   <img src="https://img.shields.io/badge/Idle%20CPU-0.0%25%20(0%20ticks)-success.svg?style=flat-square" alt="Zero Idle CPU">
-  <img src="https://img.shields.io/badge/Idle%20RSS-5.9%20MB-success.svg?style=flat-square" alt="Idle RSS 5.9 MB">
-  <img src="https://img.shields.io/badge/Throughput-625%20MB%2Fs-success.svg?style=flat-square" alt="Throughput 625 MB/s">
+  <img src="https://img.shields.io/badge/Idle%20RSS-3.0%20MB-success.svg?style=flat-square" alt="Idle RSS 3.0 MB">
+  <img src="https://img.shields.io/badge/Throughput-945%20MB%2Fs-success.svg?style=flat-square" alt="Throughput 945 MB/s">
 </p>
 
 <p align="center">
@@ -56,13 +56,10 @@ Engineered entirely in the [Goose programming language](https://aardappel.github
 
 ## Why Goosy?
 
-- ⚡ **Fast Startup (~2.9 ms) & Compact Footprint**: Standalone 266 KiB binary (`272,504` bytes). Consumes ~5.9 MB steady idle RSS and maps only libc at idle. Zero Electron, zero Chromium, zero GTK/Qt heavy runtime dependencies.
-- 🚀 **High Stream Throughput (625 MB/s)**: Pure Goose parser and O(1) circular scrollback (5 MB engine benchmark; pinned clean runs 645–661 MB/s, SGR 208 MB/s on the 5 MB label).
-- 🎨 **Three Functional Rendering Backends**:
-  - **Vulkan**: Hardware GPU rendering via `VK_KHR_wayland_surface` with embedded SPIR-V shader bytecode.
-  - **OpenGL**: Hardware GPU rendering via EGL and OpenGL ES 2.0+ & `wayland-egl`.
-  - **Pixman**: High-performance software universal fallback using `wl_shm` with zero GPU driver dependency.
-- 🪿 **Dual-Language Systems Architecture**: 100% memory-safe Goose terminal state machine and ANSI/VT parser combined with a minimal, auditable C99 Wayland bridge.
+- ⚡ **Fast Startup (~0.86 ms probe) & Compact Footprint**: Standalone 394 KiB binary (`403,576` bytes). Consumes ~3.0 MB steady idle RSS (~0.98 MB PSS) and maps only libc at idle. Zero Electron, zero Chromium, zero GTK/Qt heavy runtime dependencies.
+- 🚀 **High Stream Throughput (945 MB/s plain)**: Pure Goose parser and O(1) circular scrollback (5 MB engine benchmark; ANSI-heavy SGR 389 MB/s, realistic TUI 430 MB/s, Unicode 71 MB/s; observed plain range ~0.73–1.05 GB/s with host load).
+- 🎨 **Pure Goose Software Rendering**: The Pixman FFI renderer over `wl_shm` is the only active backend. The 0.2 C Vulkan and OpenGL ES backends were removed with `native/` and are not yet reimplemented in Goose; `--renderer=vulkan` and `--renderer=opengl` fall back to software.
+- 🪿 **100% Pure Goose Architecture**: Memory-safe Goose terminal state machine, ANSI/VT parser and direct system-library FFI with zero handwritten C bridge.
 - 🎯 **Mathematical Pixel-Perfect Rendering**: Zero-displacement text selection highlight—cell baselines and character alignments remain 100% invariant between typing and selecting. Procedural box-drawing (`U+2500..U+257F`) and block elements (`U+2580..U+259F`) are drawn with integer coordinates directly in all backends to avoid font-scaling seams or misalignment in TUIs.
 - 🖼️ **Modern Terminal Graphics**:
   - **Kitty Graphics Protocol**: RGB, RGBA, and PNG support with multi-packet chunked reassembly (`m=1`/`m=0`), targeted deletion by ID (`a=d, i=<id>`), and bounded memory allocations.
@@ -86,7 +83,7 @@ Merged results from the current Goosy 2.0 run and the saved historical 0.2 matri
 
 | Terminal Emulator | Backend | Binary Size | Cold Startup | Steady Idle RSS | Idle PSS | Idle CPU (2 s) | Throughput |
 |:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Goosy 2.0 (pure Goose, optimized)** | Pure Goose / shm | **266 KiB** | **2.93 ms**¹ | **~5.9 MB** | **~2.3 MB** | **0 ticks (0%)** | **625 MB/s**² |
+| **Goosy 2.0 (pure Goose, optimized)** | Pure Goose / shm | **394 KiB** | **0.86 ms**¹ | **~3.0 MB** | **~0.98 MB** | **0 ticks (0%)*** | **945 MB/s**² |
 | Goosy 0.2 (Pixman) | C99 + Pixman | 0.39 MB | 31.7 ms | 32.2 MB (18.6 quiet) | 21.4 MB | 0 ticks | 55.6 MB/s³ |
 | Goosy 0.2 (OpenGL) | C99 + EGL/GLES | 0.39 MB | 113.8 ms | 81.1 MB | 67.1 MB | 0 ticks | 56.8 MB/s³ |
 | Goosy 0.2 (Vulkan) | C99 + Vulkan | 0.39 MB | 63.7 ms | 42.1 MB | 27.5 MB | 0 ticks | 52.1 MB/s³ |
@@ -95,17 +92,17 @@ Merged results from the current Goosy 2.0 run and the saved historical 0.2 matri
 | Kitty | Python + C + OpenGL | 0.10 MB* | 314.2 ms | 124.7 MB | 104.7 MB | 0 ticks | 80.1 MB/s³ |
 | Konsole | C++ / Qt6 | 0.05 MB* | 289.3 ms | 100.1 MB | 69.7 MB | 0 ticks | 27.0 MB/s³ |
 
-¹ Goosy 2.0 startup is strace time from `execve` to the first Wayland `sendmsg` (median 2.93 ms; best 2.82 ms). Rows marked ³ use the historical median of 5 cold runs spawning `true`, so the startup numbers use different methods.
-² Goosy 2.0 throughput is the 5 MB in-repo engine benchmark (625 MB/s in the final test suite run; pinned clean runs 645–661 MB/s, ~477 MB/s under load; SGR 208 MB/s on the 5 MB label, ~250 MB/s actual 6.0 MB payload). This is in-memory engine throughput, not end-to-end rendering. Rows marked ³ use 10 MB verified end-to-end streaming with `\033[c` drain synchronization.
-\* Kitty and Konsole binary sizes are launcher stubs; their runtime libraries are much larger.
+¹ Goosy 2.0 startup is Popen-to-first-Wayland-request probe median 0.86 ms (min 0.77 ms); an earlier strace exec-to-sendmsg pass measured 2.93 ms. Rows marked ³ use the historical median of 5 cold runs spawning `true`, so the startup numbers use different methods.
+² Goosy 2.0 throughput is the 5 MB in-repo engine benchmark: plain 945 MB/s, ANSI-heavy SGR 389 MB/s, realistic TUI 430 MB/s, Unicode 71 MB/s (latest noisy-host run; observed plain range ~0.73–1.05 GB/s). This is in-memory engine throughput, not end-to-end rendering. Rows marked ³ use 10 MB verified end-to-end streaming with `\033[c` drain synchronization. * Idle CPU / wakeups were verified in pass 3 as 0 ticks and 0 context switches; pass 4 did not re-measure them (event loop unchanged).
+* Kitty and Konsole binary sizes are launcher stubs; their runtime libraries are much larger.
 
-Optimization pass 3 results: binary 272,504 B (`-Oz` via Clang wrapper; ≤300 KiB target met), idle CPU 0 ticks/5 s with 0 context switches, plain 625 MB/s in the final test suite run (pinned clean runs 645–661 MB/s; ≥500 MB/s target met), SGR 208 MB/s on the 5 MB label (~250 MB/s actual 6.0 MB payload), scrollback 25M lines/s. Startup (2.93 ms strace median), idle RSS (~5.9 MB) and idle PSS (~2.3 MB) targets are not met. Only libc is mapped at idle; default ASCII text uses embedded JetBrains Mono glyph tables and does not load FreeType, HarfBuzz or fontconfig. Full before/after tables, methods and bottlenecks are in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
+Optimization pass 4 results: binary 403,576 B (394 KiB; ≤200 KiB target not met), idle RSS ~3.0 MB and idle PSS ~0.98 MB (targets met), Popen-to-first-request startup median 0.86 ms, plain 945 MB/s (target ≥1 GB/s not consistently met), SGR 389 MB/s, TUI 430 MB/s, Unicode 71 MB/s, scroll ~5M lines/s under noisy host load. Only libc is mapped at idle; default ASCII text uses embedded JetBrains Mono glyph tables and does not load FreeType, HarfBuzz or fontconfig. Full before/after tables, methods and bottlenecks are in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
 
 ### Microbenchmarks
 
-- 📜 **O(1) Circular Scrollback**: **25M lines/s** (50,000 line scrollback operations).
-- ⚡ **Plain ASCII Streaming**: **625 MB/s** final test suite run (pinned clean runs 645–661 MB/s; 5 MB sequential parsing).
-- 🎨 **SGR Truecolor Streaming**: **208 MB/s** on the 5 MB label (~250 MB/s actual 6.0 MB payload).
+- 📜 **O(1) Circular Scrollback**: **~5M lines/s** (50,000 line scrollback operations, noisy host run).
+- ⚡ **Plain ASCII Streaming**: **945 MB/s** latest suite run (observed ~0.73–1.05 GB/s with host load; 5 MB sequential parsing).
+- 🎨 **ANSI-heavy SGR / Realistic TUI / Unicode**: **389 / 430 / 71 MB/s** (5 MB engine workloads).
 - 🖼️ **Software Rendering**: direct Pixman FFI from Goose with damage-rectangle union.
 
 ---

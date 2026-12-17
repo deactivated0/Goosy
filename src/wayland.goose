@@ -580,6 +580,10 @@ export fn goosy_cb_seat_capabilities(data: u64, seat: u64, caps: u32) {
 }
 export fn goosy_cb_kb_keymap(data: u64, kb: u64, format: u32, fd: i32, size: u32) {
     if format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 {
+        if sys::rd_i32(data, S_PENDING_KEYMAP_FLAG) != 0 {
+            let old = sys::rd_i32(data, S_PENDING_KEYMAP_FD);
+            if old >= 0 { close(old); }
+        }
         sys::wr_i32(data, S_PENDING_KEYMAP_FD, fd);
         sys::wr_u32(data, S_PENDING_KEYMAP_SIZE, size);
         sys::wr_i32(data, S_PENDING_KEYMAP_FLAG, 1);
@@ -797,15 +801,19 @@ fn ensure_input(st: u64) {
         add_listener(p, st, L_PDEV_OFFER, st);
     }
 }
-fn service() {
-    let st = g_st;
-    if st == 0 { return; }
+// Parse the keymap only when keyboard or modifier input needs it. This keeps
+// libxkbcommon, its keymap allocations, and the parser out of idle startup.
+fn ensure_keymap(st: u64) {
     if sys::rd_i32(st, S_PENDING_KEYMAP_FLAG) != 0 {
         let fd = sys::rd_i32(st, S_PENDING_KEYMAP_FD);
         let size = sys::rd_u32(st, S_PENDING_KEYMAP_SIZE);
         sys::wr_i32(st, S_PENDING_KEYMAP_FLAG, 0);
         let _ = xkb::set_keymap_fd(fd, size);
     }
+}
+fn service() {
+    let st = g_st;
+    if st == 0 { return; }
     let ack = sys::rd_u32(st, S_PENDING_ACK);
     if ack != 0 {
         sys::wr_u32(st, S_PENDING_ACK, 0);
@@ -979,6 +987,7 @@ fn poll_event() -> i32 {
                 sys::wr_u32(st, S_REPEAT_KEY, 0);
             }
             if !pressed { continue; }
+            ensure_keymap(st);
             var sym: u32 = 0;
             var mods: i32 = 0;
             var ulen: i32 = 0;
@@ -1099,6 +1108,7 @@ fn handle_timer_repeat() {
     if st == 0 { return; }
     let key = sys::rd_u32(st, S_REPEAT_KEY);
     if key == 0 { return; }
+    ensure_keymap(st);
     var sym: u32 = 0;
     var mods: i32 = 0;
     var ulen: i32 = 0;
@@ -1269,6 +1279,8 @@ fn destroy_shm_buffer(st: u64, off: i64) {
     sys::wr_i32(b, 40, 0);
 }
 fn create_shm_buffer(st: u64, off: i64, w: i32, h: i32) -> i32 {
+    // memfd pages are zero-filled on demand: XRGB8888 zero is opaque black,
+    // the default background, so untouched pages need neither memset nor RSS.
     let shm = sys::rd_u64(st, S_SHM);
     if shm == 0 || w <= 0 || h <= 0 || w > MAX_DIM || h > MAX_DIM { return -1; }
     let stride = w * 4;
@@ -1278,7 +1290,6 @@ fn create_shm_buffer(st: u64, off: i64, w: i32, h: i32) -> i32 {
     if ftruncate(fd, size) < 0 { close(fd); return -1; }
     let px = mmap(0, size as u64, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if px == 0xFFFFFFFFFFFFFFFF { close(fd); return -1; }
-    let _ = memset_c(px, 0, size as u64);
     let pool = req3(shm, 0, iface("wl_shm_pool"), 0, 0, fd as u64, size as u64);
     close(fd);
     if pool == 0 { munmap(px, size as u64); return -1; }
@@ -1671,6 +1682,11 @@ fn clipboard_next_timeout_ms() -> i32 {
 fn close() {
     let st = g_st;
     if st == 0 { return; }
+    if sys::rd_i32(st, S_PENDING_KEYMAP_FLAG) != 0 {
+        let pfd = sys::rd_i32(st, S_PENDING_KEYMAP_FD);
+        if pfd >= 0 { close(pfd); }
+        sys::wr_i32(st, S_PENDING_KEYMAP_FLAG, 0);
+    }
     finish_in_xfer(st, S_CLIP_IN, false);
     finish_in_xfer(st, S_PRIM_IN, false);
     var i: i64 = 0;

@@ -202,7 +202,7 @@ fn main() {
     var autoscroll_active    = false;
     var last_autoscroll_ns: i64 = 0;
 
-    var mouse_tracking_press = false;
+    var mouse_btn_held: i32  = -1; // 0=left, 1=middle, 2=right held by app
     var ctrl_link_press      = false;
     var mouse_press_c: i32   = 0;
     var mouse_press_r: i32   = 0;
@@ -335,6 +335,11 @@ fn main() {
                     drag_right = false;
                     autoscroll_active = false;
                     ctrl_link_press = false;
+                    if mouse_btn_held >= 0 {
+                        input::encode_mouse(mouse_out, scr, mouse_btn_held, mouse_press_c, mouse_press_r, false);
+                        if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
+                        mouse_btn_held = -1;
+                    }
                 }
                 scr.st.title_dirty = true;
                 screen::mark_row_dirty(scr, scr.st.cy);
@@ -508,24 +513,23 @@ fn main() {
                             autoscroll_active = false;
                         }
                     }
-                } else if mouse_tracking_press {
+                } else if mouse_btn_held >= 0 && (scr.st.mouse_mode == 1002 || scr.st.mouse_mode == 1003) {
                     let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
                                           ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
                     if c != mouse_press_c || r != mouse_press_r {
-                        // User dragged across cells: release synthetic press on client app & begin local selection!
-                        input::encode_mouse(mouse_out, scr, 0, mouse_press_c, mouse_press_r, false);
+                        mouse_press_c = c;
+                        mouse_press_r = r;
+                        input::encode_mouse(mouse_out, scr, 32 + mouse_btn_held, c, r, true);
                         if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
-                        mouse_tracking_press = false;
-                        drag_left = true;
-                        drag_start_y = ptr_y;
-                        autoscroll_active = false;
-                        let drag_ctrl = (ffi::wl_ev_c() & ffi::MOD_CTRL) != 0;
-                        let sel_mode = if drag_ctrl { screen::SEL_BLOCK } else { screen::SEL_CHAR };
-                        let abs_press_r = screen::visible_row_to_abs(scr, mouse_press_r);
-                        let abs_r = screen::visible_row_to_abs(scr, r);
-                        let sc0 = screen::snap_wide_col(scr, abs_press_r, mouse_press_c, true);
-                        screen::set_sel_abs(scr, sel_mode, sc0, abs_press_r, sc0, abs_press_r);
-                        screen::update_drag_abs(scr, c, abs_r);
+                    }
+                } else if scr.st.mouse_mode == 1003 && mouse_btn_held < 0 && !drag_left && !drag_right {
+                    let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
+                                          ffi::font_cell_width(), ffi::font_cell_height(), scr.st.cols, scr.st.rows, title_h);
+                    if c != mouse_press_c || r != mouse_press_r {
+                        mouse_press_c = c;
+                        mouse_press_r = r;
+                        input::encode_mouse(mouse_out, scr, 35, c, r, true);
+                        if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                     }
                 } else if drag_right {
                     let c, r = px_to_cell(ptr_x, ptr_y, sc, cfg.padding,
@@ -629,13 +633,8 @@ fn main() {
                                 }
                                 last_click_ns = now; last_click_c = c; last_click_r = r;
 
-                                if click_count >= 2 {
-                                    // Multi-click selection (word/line) overrides client mouse tracking
-                                    if mouse_tracking_press {
-                                        input::encode_mouse(mouse_out, scr, 0, mouse_press_c, mouse_press_r, false);
-                                        if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
-                                        mouse_tracking_press = false;
-                                    }
+                                if (shift || scr.st.mouse_mode == 0) && click_count >= 2 {
+                                    // Multi-click selection only when not reporting to an app
                                     drag_left = true;
                                     drag_start_y = ptr_y;
                                     autoscroll_active = false;
@@ -652,7 +651,6 @@ fn main() {
                                         ffi::wl_clipboard_set(sel_out);
                                     }
                                 } else if shift || scr.st.mouse_mode == 0 {
-                                    mouse_tracking_press = false;
                                     drag_left = true;
                                     drag_start_y = ptr_y;
                                     autoscroll_active = false;
@@ -668,7 +666,7 @@ fn main() {
                                         scr.st.sel_active = false;
                                         screen::mark_all_dirty(scr);
                                     }
-                                    mouse_tracking_press = true;
+                                    mouse_btn_held = 0;
                                     mouse_press_c = c;
                                     mouse_press_r = r;
                                     input::encode_mouse(mouse_out, scr, 0, c, r, true);
@@ -682,7 +680,6 @@ fn main() {
                             } else if drag_left {
                                 drag_left = false;
                                 autoscroll_active = false;
-                                mouse_tracking_press = false;
                                 if scr.st.sel_active {
                                     if click_count == 1 && scr.st.sel_x0 == scr.st.sel_x1 && scr.st.sel_id0 == scr.st.sel_id1 && !shift {
                                         scr.st.sel_active = false;
@@ -697,9 +694,8 @@ fn main() {
                                         }
                                     }
                                 }
-                            } else if mouse_tracking_press {
-                                // User clicked in-place without dragging: deliver clean release to client
-                                mouse_tracking_press = false;
+                            } else if mouse_btn_held == 0 {
+                                mouse_btn_held = -1;
                                 input::encode_mouse(mouse_out, scr, 0, c, r, false);
                                 if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                                 if scr.st.sel_active {
@@ -713,6 +709,13 @@ fn main() {
                         }
                     } else if btn == 274 { // Middle click: paste from primary selection or forward to client
                         if scr.st.mouse_mode != 0 && !shift {
+                            if pressed {
+                                mouse_btn_held = 1;
+                                mouse_press_c = c;
+                                mouse_press_r = r;
+                            } else if mouse_btn_held == 1 {
+                                mouse_btn_held = -1;
+                            }
                             input::encode_mouse(mouse_out, scr, 1, c, r, pressed);
                             if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                         } else if pressed {
@@ -720,6 +723,13 @@ fn main() {
                         }
                     } else if btn == 273 { // Right click
                         if scr.st.mouse_mode != 0 && !shift {
+                            if pressed {
+                                mouse_btn_held = 2;
+                                mouse_press_c = c;
+                                mouse_press_r = r;
+                            } else if mouse_btn_held == 2 {
+                                mouse_btn_held = -1;
+                            }
                             input::encode_mouse(mouse_out, scr, 2, c, r, pressed);
                             if mouse_out.len > 0 { ffi::pty_write(mouse_out); }
                         } else if pressed {

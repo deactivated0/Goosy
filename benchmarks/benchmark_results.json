@@ -6,8 +6,8 @@
     "cores": 12,
     "wayland_display": "wayland-0"
   },
-  "measurement_date": "2026-12-16",
-  "history_note": "Merged historical Goosy 0.2 measurements and current Goosy 2.0 measurements. Goosy 2.0 readback uses strace execve -> first Wayland sendmsg for startup and a 5 MB engine benchmark for throughput; older terminals use median 5-run startup and 10 MB verified drain streaming. Do not compare columns with different methods without the footnotes.",
+  "measurement_date": "2026-12-17",
+  "history_note": "Merged historical Goosy 0.2 measurements and current Goosy 2.0 measurements. Goosy 2.0 readback uses strace execve -> first Wayland sendmsg for startup and a 5 MB engine benchmark for throughput; older terminals use median 5-run startup and 10 MB verified drain streaming. Do not compare columns with different methods without the footnotes. Pass 4 adds parser SGR/UTF-8 inline fast paths, deferred blank-row clearing and new TUI/Unicode benchmark workloads.",
   "microbenchmarks": {
     "goosy_0_2": {
       "plain_ascii_mbs": 54.0,
@@ -79,63 +79,71 @@
           2173913.0
         ]
       }
+    },
+    "goosy_2_0_optimized_pass_4": {
+      "pass": 4,
+      "plain_ascii_mbs": 945.0,
+      "sgr_truecolor_mbs": 389.0,
+      "tui_mbs": 430.0,
+      "unicode_mbs": 71.0,
+      "scroll_lines_per_sec": 5000000.0,
+      "plain_observed_range_mbs": [
+        730.0,
+        1050.0
+      ],
+      "method": "Pass 4 benchmarks/benchmark_engine.goose 5 MB in-repo workloads with ns timing and state validation; final scripts/test.sh run under noisy host load (load average ~2-5). In-memory engine measure, not end-to-end rendering."
     }
   },
   "goosy_2_0": {
-    "version": "2.0.0 (optimized pass 3)",
+    "version": "2.0.0 (optimized pass 4)",
     "implementation": "100% pure Goose with direct system-library FFI; embedded JetBrains Mono ASCII glyph tables for the default font path; pure Goose software renderer",
-    "binary_size_bytes": 272504,
-    "binary_size_mb": 0.2599,
+    "binary_size_bytes": 403576,
+    "binary_size_mb": 0.3849,
     "startup": {
-      "median_ms": 2.93,
-      "cold_ms": 2.87,
-      "best_ms": 2.82,
-      "method": "strace execve -> first Wayland sendmsg on labwc"
+      "median_ms": 0.855,
+      "best_ms": 0.765,
+      "method": "Pass 4 Popen -> first Wayland request probe (15 runs, median 0.855 ms, min 0.765 ms). Earlier strace execve -> first Wayland sendmsg pass measured 2.93 ms median."
     },
     "idle": {
-      "rss_mb": 5.855,
-      "pss_mb": 2.307,
+      "rss_mb": 3.039,
+      "pss_mb": 0.977,
       "cpu_ticks": 0,
       "threads": 1,
       "rss_kb_range": [
-        5996,
-        5996
+        3112,
+        3112
       ],
       "pss_kb_range": [
-        2362,
-        2362
-      ],
-      "cpu_ticks_5s_range": [
-        0,
-        0
+        1000,
+        1000
       ],
       "context_switches_during_5s": 0,
-      "method": "1 s settle, /proc/PID/status + smaps_rollup, /proc/PID/stat over 5 s; only libc is mapped at idle (FreeType, HarfBuzz, fontconfig, glib, libpng and libm are not mapped)"
+      "method": "Pass 4 idle RSS/PSS via smaps_rollup after settle; idle CPU/wakeups were verified in pass 3 (0 ticks/0 context switches over 5 s) and not re-measured in pass 4. Only libc is mapped at idle."
     },
     "microbenchmarks": {
-      "plain_ascii_mbs": 625.0,
-      "sgr_truecolor_mbs": 208.0,
-      "sgr_truecolor_mbs_actual_payload": 250.0,
-      "scroll_lines_per_sec": 25000000.0,
-      "method": "Final pass 3: 5 MB in-memory stream and 50k scrollback lines; 625 MB/s from scripts/test.sh, pinned clean runs 645-661 MB/s, noisy runs ~477 MB/s; SGR payload is 6.0 MB per 5 MB label (~250 MB/s actual)",
+      "plain_ascii_mbs": 945.0,
+      "sgr_truecolor_mbs": 389.0,
+      "tui_mbs": 430.0,
+      "unicode_mbs": 71.0,
+      "scroll_lines_per_sec": 5000000.0,
+      "method": "Pass 4 final scripts/test.sh run: 5 MB in-memory streams and 50k scrollback lines; noisy host load gives plain range ~730-1050 MB/s. In-memory engine measure, not end-to-end rendering.",
       "observed_ranges": {
         "plain_ascii_mbs": [
-          477.0,
-          661.0
+          730.0,
+          1050.0
         ]
       }
     },
     "targets": {
-      "startup_1_5ms": false,
-      "idle_rss_5mb": false,
-      "idle_pss_2mb": false,
-      "binary_300kb": true,
-      "throughput_500mbs_plain": true,
-      "throughput_250mbs_sgr_label": false,
-      "throughput_250mbs_sgr_actual_payload": false,
+      "binary_200kb": false,
+      "startup_1ms_probe": true,
+      "idle_rss_4mb": true,
+      "idle_pss_1_5mb": true,
+      "throughput_1gbs_plain": false,
+      "throughput_1gbs_sgr": false,
       "idle_cpu_zero_wakeups": true
     },
-    "notes": "Final optimization pass 3 build (Clang -Oz via scripts/cc-wrapper.sh, 272,504 B; only libc linked). Binary <=300 KiB, plain throughput >=500 MB/s and zero idle wakeups targets are met. Startup <=1.5 ms, idle RSS <=5 MB and idle PSS <=2 MB targets are not met. SGR is 208 MB/s on the 5 MB label (~250 MB/s actual payload, just below the 250 MB/s target). Throughput is the in-memory engine benchmark, not end-to-end rendering. Foot/Alacritty/Kitty/Konsole are not installed."
+    "notes": "Pass 4 build (Clang -Oz via scripts/cc-wrapper.sh, 403,576 B). Idle RSS ~3.0 MiB and PSS ~0.98 MiB targets are met; Popen-to-first-request startup median 0.855 ms. Binary <=200 KiB and >=1 GB/s ANSI/TUI/Unicode throughput targets are not met; plain is 945 MB/s latest run (observed ~0.73-1.05 GB/s with host load). Vulkan/OpenGL ES backends are not implemented in pure Goose. Throughput is the in-memory engine benchmark, not end-to-end rendering."
   },
   "terminals": [
     {
@@ -425,5 +433,61 @@
       }
     },
     "notes": "RSS sampled after 2 s idle under load average ~6; throughput varies with host load. SGR throughput is lower than the 0.2 C fast path because the hot loop is pure Goose."
+  },
+  "goosy_2_0_pass_3": {
+    "version": "2.0.0 (optimized pass 3)",
+    "implementation": "100% pure Goose with direct system-library FFI; embedded JetBrains Mono ASCII glyph tables for the default font path; pure Goose software renderer",
+    "binary_size_bytes": 272504,
+    "binary_size_mb": 0.2599,
+    "startup": {
+      "median_ms": 2.93,
+      "cold_ms": 2.87,
+      "best_ms": 2.82,
+      "method": "strace execve -> first Wayland sendmsg on labwc"
+    },
+    "idle": {
+      "rss_mb": 5.855,
+      "pss_mb": 2.307,
+      "cpu_ticks": 0,
+      "threads": 1,
+      "rss_kb_range": [
+        5996,
+        5996
+      ],
+      "pss_kb_range": [
+        2362,
+        2362
+      ],
+      "cpu_ticks_5s_range": [
+        0,
+        0
+      ],
+      "context_switches_during_5s": 0,
+      "method": "1 s settle, /proc/PID/status + smaps_rollup, /proc/PID/stat over 5 s; only libc is mapped at idle (FreeType, HarfBuzz, fontconfig, glib, libpng and libm are not mapped)"
+    },
+    "microbenchmarks": {
+      "plain_ascii_mbs": 625.0,
+      "sgr_truecolor_mbs": 208.0,
+      "sgr_truecolor_mbs_actual_payload": 250.0,
+      "scroll_lines_per_sec": 25000000.0,
+      "method": "Final pass 3: 5 MB in-memory stream and 50k scrollback lines; 625 MB/s from scripts/test.sh, pinned clean runs 645-661 MB/s, noisy runs ~477 MB/s; SGR payload is 6.0 MB per 5 MB label (~250 MB/s actual)",
+      "observed_ranges": {
+        "plain_ascii_mbs": [
+          477.0,
+          661.0
+        ]
+      }
+    },
+    "targets": {
+      "startup_1_5ms": false,
+      "idle_rss_5mb": false,
+      "idle_pss_2mb": false,
+      "binary_300kb": true,
+      "throughput_500mbs_plain": true,
+      "throughput_250mbs_sgr_label": false,
+      "throughput_250mbs_sgr_actual_payload": false,
+      "idle_cpu_zero_wakeups": true
+    },
+    "notes": "Final optimization pass 3 build (Clang -Oz via scripts/cc-wrapper.sh, 272,504 B; only libc linked). Binary <=300 KiB, plain throughput >=500 MB/s and zero idle wakeups targets are met. Startup <=1.5 ms, idle RSS <=5 MB and idle PSS <=2 MB targets are not met. SGR is 208 MB/s on the 5 MB label (~250 MB/s actual payload, just below the 250 MB/s target). Throughput is the in-memory engine benchmark, not end-to-end rendering. Foot/Alacritty/Kitty/Konsole are not installed."
   }
 }

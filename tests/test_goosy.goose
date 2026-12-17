@@ -5,10 +5,13 @@
 import src.colors;
 import src.config;
 import src.ffi;
+import src.font;
 import src.input;
 import src.modes;
 import src.parser;
+import src.render;
 import src.screen;
+import src.sys;
 import src.utf8;
 
 fn test_utf8_decoding() {
@@ -1284,6 +1287,82 @@ fn test_engine_scroll_down_alt_screen_and_live_invalidation() {
     assert(s2.st.alt_scroll_mode);
 }
 
+fn test_reset_sgr_and_fastfetch_stream_continuity() {
+    var pal = colors::default_palette();
+    var scr = screen::Screen { .. };
+    screen::init(scr, 40, 4, pal.fg, pal.bg, 20, 0);
+    var par = parser::Parser { .. };
+
+    // Fastfetch and other tools start chunks with ESC[m (empty SGR reset).
+    // It must not drop the remainder of the input slice.
+    parser::feed_slice(par, scr, pal, "\x1b[mHello\x1b[0m World\r\n\x1b[m\x1b[38;2;1;2;3mColor\r\n");
+    assert(screen::visible_cell(scr, 0, 0).cp == 'H');
+    assert(screen::visible_cell(scr, 6, 0).cp == 'W');
+    assert(screen::visible_cell(scr, 0, 1).cp == 'C');
+    assert(screen::visible_cell(scr, 0, 1).fg == 0x010203);
+    assert(scr.st.cx == 0 && scr.st.cy == 2);
+
+    // CSI G value positioning (fastfetch uses it for aligned values).
+    scr.st.cx = 0; scr.st.cy = 2;
+    parser::feed_slice(par, scr, pal, "\x1b[10GVal");
+    assert(screen::visible_cell(scr, 9, 2).cp == 'V');
+    assert(screen::visible_cell(scr, 11, 2).cp == 'l');
+}
+
+fn test_color_glyph_emoji_and_premultiplied_blend() {
+    // Use the default terminal font conditions so glyph lookup is active.
+    let r = font::init("JetBrains Mono", 10, 96, 0);
+    assert(r == 0);
+    let cps: u32[5] = [0x1F4C1, 0x1F381, 0x1F4CB, 0x2764, 0x2B50];
+    for i in 0..5 {
+        let g = font::get_glyph(cps[i], 0);
+        assert(g != 0);
+        assert(sys::rd_i32(g, 0) > 0 && sys::rd_i32(g, 4) > 0);
+        assert(sys::rd_u8(g, 24) == 1); // color glyph (BGRA)
+        assert(sys::rd_u64(g, 32) != 0);
+    }
+    font::close();
+
+    // FreeType color bitmaps are premultiplied BGRA: over white, a 50% alpha
+    // source (B=20,G=40,R=60,A=128) must lighten to (R=187,G=167,B=147).
+    assert(render::blend_premul_pixel(0x803C2814, 0xFFFFFFFF) == 0xFFBBA793);
+    assert(render::blend_premul_pixel(0xFF112233, 0xFFFFFFFF) == 0xFF112233);
+    assert(render::blend_premul_pixel(0x00000000, 0xFF445566) == 0xFF445566);
+}
+
+fn test_sgr_mouse_encoding_and_drag_codes() {
+    var pal = colors::default_palette();
+    var scr = screen::Screen { .. };
+    screen::init(scr, 20, 5, pal.fg, pal.bg, 20, 0);
+    var out: u8[>..] = [];
+
+    // Application mouse mode off: no output.
+    input::encode_mouse(out, scr, 0, 2, 3, true);
+    assert(out.len == 0);
+
+    scr.st.mouse_mode = 1002;
+    scr.st.mouse_sgr = true;
+    input::encode_mouse(out, scr, 0, 2, 3, true);
+    assert(eq_bytes(out, "\x1b[<0;3;4M"));
+    // Drag motion carries button + 32 and uses final 'M'.
+    input::encode_mouse(out, scr, 32, 4, 3, true);
+    assert(eq_bytes(out, "\x1b[<32;5;4M"));
+    input::encode_mouse(out, scr, 0, 4, 3, false);
+    assert(eq_bytes(out, "\x1b[<0;5;4m"));
+    // Any-motion mode without a button uses code 35.
+    input::encode_mouse(out, scr, 35, 1, 2, true);
+    assert(eq_bytes(out, "\x1b[<35;2;3M"));
+
+    // Legacy X10 encoding: press, drag motion, release.
+    scr.st.mouse_sgr = false;
+    input::encode_mouse(out, scr, 0, 2, 3, true);
+    assert(out.len == 6 && out[0] == 0x1B && out[1] == '[' && out[2] == 'M' && out[3] == 32 && out[4] == 35 && out[5] == 36);
+    input::encode_mouse(out, scr, 32, 3, 3, true);
+    assert(out.len == 6 && out[3] == 64 && out[4] == 36 && out[5] == 36);
+    input::encode_mouse(out, scr, 0, 3, 3, false);
+    assert(out.len == 6 && out[3] == 35 && out[4] == 36 && out[5] == 36);
+}
+
 fn main() {
     test_utf8_decoding();
     test_osc7_and_osc133_prompt_jumps();
@@ -1306,5 +1385,8 @@ fn main() {
     test_selection_anchoring_output_resize_zoom();
     test_deep_scrollback_offscreen_persistence();
     test_engine_scroll_down_alt_screen_and_live_invalidation();
+    test_reset_sgr_and_fastfetch_stream_continuity();
+    test_color_glyph_emoji_and_premultiplied_blend();
+    test_sgr_mouse_encoding_and_drag_codes();
     print("goosy: all Goose unit tests passed");
 }

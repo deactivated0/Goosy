@@ -159,6 +159,25 @@ fn blend_a8(dx: i32, dy: i32, g: u64, fg: u32) {
     damage(x0, y0, w, h);
 }
 
+// FreeType color glyphs are premultiplied BGRA. Blend them as premultiplied
+// source over the opaque destination: out = src + dst * (1 - a).
+fn blend_premul_pixel(src_px: u32, dst_px: u32) -> u32 {
+    let a = (src_px >> 24) & 0xFF;
+    if a == 0 { return dst_px; }
+    if a == 255 { return 0xFF000000 | (src_px & 0x00FFFFFF); }
+    let ia = 255 - a;
+    let sr = (src_px >> 16) & 0xFF;
+    let sg = (src_px >> 8) & 0xFF;
+    let sb = src_px & 0xFF;
+    let dr = (dst_px >> 16) & 0xFF;
+    let dg = (dst_px >> 8) & 0xFF;
+    let db = dst_px & 0xFF;
+    let nr = sr + (dr * ia) / 255;
+    let ng = sg + (dg * ia) / 255;
+    let nb = sb + (db * ia) / 255;
+    return 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+}
+
 fn blend_color(dx: i32, dy: i32, g: u64, max_w: i32, max_h: i32) {
     if g_px == 0 || g == 0 { return; }
     let bmp = sys::rd_u64(g, 32);
@@ -193,16 +212,14 @@ fn blend_color(dx: i32, dy: i32, g: u64, max_w: i32, max_h: i32) {
                     let sxx = (x * gw) / dw;
                     let src = sys::rd_u32(bmp, ((syy as i64) * (stride as i64) + (sxx as i64)) * 4);
                     let a = (src >> 24) & 0xFF;
-                    if a == 255 {
-                        sys::wr_u32(g_px, ((ty as i64) * (g_stride as i64) + (tx as i64)) * 4, src);
-                    } else if a != 0 {
-                        let d = sys::rd_u32(g_px, ((ty as i64) * (g_stride as i64) + (tx as i64)) * 4);
-                        let ia = 255 - a;
-                        let nr = (((src >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * ia) / 255;
-                        let ng = (((src >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * ia) / 255;
-                        let nb = ((src & 0xFF) * a + (d & 0xFF) * ia) / 255;
-                        sys::wr_u32(g_px, ((ty as i64) * (g_stride as i64) + (tx as i64)) * 4,
-                                    0xFF000000 | (nr << 16) | (ng << 8) | nb);
+                    if a != 0 {
+                        let off = ((ty as i64) * (g_stride as i64) + (tx as i64)) * 4;
+                        if a == 255 {
+                            sys::wr_u32(g_px, off, 0xFF000000 | (src & 0x00FFFFFF));
+                        } else {
+                            let d = sys::rd_u32(g_px, off);
+                            sys::wr_u32(g_px, off, blend_premul_pixel(src, d));
+                        }
                     }
                 }
                 x += 1;

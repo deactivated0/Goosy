@@ -103,6 +103,13 @@ fn cell_width(cp: u32) -> i32 {
     if cp < 0x0300 { return 1; }
     if is_combining(cp) { return 0; }
 
+    // Fast paths for common wide and narrow blocks.
+    if cp >= 0x4E00 && cp <= 0x9FFF { return 2; }
+    if cp >= 0x3040 && cp <= 0x30FF { return 2; }
+    if cp >= 0xAC00 && cp <= 0xD7A3 { return 2; }
+    if cp >= 0x1F000 && cp <= 0x1FAFF { return 2; }
+    if cp >= 0x2500 && cp <= 0x25FC { return 1; }
+
     // East Asian Wide / Fullwidth & common Emoji/Symbol blocks (matching go-runewidth / Bubble Tea)
     if (cp >= 0x1100 && cp <= 0x115F) ||
        cp == 0x231A || cp == 0x231B ||
