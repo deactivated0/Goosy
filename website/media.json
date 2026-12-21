@@ -1,0 +1,14 @@
+[
+  {
+    "source": "assets/screenshots/goosy_main.png",
+    "destination": "media/visual-0.png"
+  },
+  {
+    "source": "assets/screenshots/goosy_colors.png",
+    "destination": "media/visual-1.png"
+  },
+  {
+    "source": "assets/screenshots/goosy_fastfetch.png",
+    "destination": "media/visual-2.png"
+  }
+]
