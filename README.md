@@ -56,7 +56,7 @@ Engineered entirely in the [Goose programming language](https://aardappel.github
 
 ## Why Goosy?
 
-- ⚡ **Fast Startup (~0.86 ms probe) & Compact Footprint**: Standalone 394 KiB binary (`403,576` bytes). Consumes ~3.0 MB steady idle RSS (~0.98 MB PSS) and maps only libc at idle. Zero Electron, zero Chromium, zero GTK/Qt heavy runtime dependencies.
+- ⚡ **Fast Startup (~0.86 ms probe) & Compact Footprint**: Standalone 394 KB binary (`403,576` bytes). Consumes ~3.0 MB steady idle RSS (~0.98 MB PSS) and maps only libc at idle. Zero Electron, zero Chromium, zero GTK/Qt heavy runtime dependencies.
 - 🚀 **High Stream Throughput (945 MB/s plain)**: Pure Goose parser and O(1) circular scrollback (5 MB engine benchmark; ANSI-heavy SGR 389 MB/s, realistic TUI 430 MB/s, Unicode 71 MB/s; observed plain range ~0.73–1.05 GB/s with host load).
 - 🎨 **Pure Goose Software Rendering**: The Pixman FFI renderer over `wl_shm` is the only active backend. The 0.2 C Vulkan and OpenGL ES backends were removed with `native/` and are not yet reimplemented in Goose; `--renderer=vulkan` and `--renderer=opengl` fall back to software.
 - 🪿 **100% Pure Goose Architecture**: Memory-safe Goose terminal state machine, ANSI/VT parser and direct system-library FFI with zero handwritten C bridge.
@@ -83,20 +83,20 @@ Merged results from the current Goosy 2.0 run and the saved historical 0.2 matri
 
 | Terminal Emulator | Backend | Binary Size | Cold Startup | Steady Idle RSS | Idle PSS | Idle CPU (2 s) | Throughput |
 |:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Goosy 2.0 (pure Goose, optimized)** | Pure Goose / shm | **394 KiB** | **0.86 ms**¹ | **~3.0 MB** | **~0.98 MB** | **0 ticks (0%)*** | **945 MB/s**² |
-| Goosy 0.2 (Pixman) | C99 + Pixman | 0.39 MB | 31.7 ms | 32.2 MB (18.6 quiet) | 21.4 MB | 0 ticks | 55.6 MB/s³ |
-| Goosy 0.2 (OpenGL) | C99 + EGL/GLES | 0.39 MB | 113.8 ms | 81.1 MB | 67.1 MB | 0 ticks | 56.8 MB/s³ |
-| Goosy 0.2 (Vulkan) | C99 + Vulkan | 0.39 MB | 63.7 ms | 42.1 MB | 27.5 MB | 0 ticks | 52.1 MB/s³ |
-| Foot | C99 + wl_shm | 0.48 MB | 64.0 ms | 20.9 MB | 9.4 MB | 0 ticks | 98.2 MB/s³ |
-| Alacritty | Rust + OpenGL | 8.30 MB | 164.0 ms | 93.3 MB | 78.1 MB | 1 tick | 55.1 MB/s³ |
-| Kitty | Python + C + OpenGL | 0.10 MB* | 314.2 ms | 124.7 MB | 104.7 MB | 0 ticks | 80.1 MB/s³ |
-| Konsole | C++ / Qt6 | 0.05 MB* | 289.3 ms | 100.1 MB | 69.7 MB | 0 ticks | 27.0 MB/s³ |
+| **Goosy 2.0 (pure Goose, optimized)** | Pure Goose / shm | **394 KB** | **0.86 ms**¹ | **~3.0 MB** | **~0.98 MB** | **0 ticks (0%)*** | **945 MB/s**³ |
+| Goosy 0.2 (Pixman) | C99 + Pixman | 0.39 MB | 31.7 ms | 32.2 MB (18.6 quiet) | 21.4 MB | 0 ticks | 55.6 MB/s² |
+| Goosy 0.2 (OpenGL) | C99 + EGL/GLES | 0.39 MB | 113.8 ms | 81.1 MB | 67.1 MB | 0 ticks | 56.8 MB/s² |
+| Goosy 0.2 (Vulkan) | C99 + Vulkan | 0.39 MB | 63.7 ms | 42.1 MB | 27.5 MB | 0 ticks | 52.1 MB/s² |
+| Foot | C99 + wl_shm | 0.48 MB | 64.0 ms | 20.9 MB | 9.4 MB | 0 ticks | 98.2 MB/s² |
+| Alacritty | Rust + OpenGL | 8.30 MB | 164.0 ms | 93.3 MB | 78.1 MB | 1 tick | 55.1 MB/s² |
+| Kitty | Python + C + OpenGL | 0.10 MB* | 314.2 ms | 124.7 MB | 104.7 MB | 0 ticks | 80.1 MB/s² |
+| Konsole | C++ / Qt6 | 0.05 MB* | 289.3 ms | 100.1 MB | 69.7 MB | 0 ticks | 27.0 MB/s² |
 
-¹ Goosy 2.0 startup is Popen-to-first-Wayland-request probe median 0.86 ms (min 0.77 ms); an earlier strace exec-to-sendmsg pass measured 2.93 ms. Rows marked ³ use the historical median of 5 cold runs spawning `true`, so the startup numbers use different methods.
-² Goosy 2.0 throughput is the 5 MB in-repo engine benchmark: plain 945 MB/s, ANSI-heavy SGR 389 MB/s, realistic TUI 430 MB/s, Unicode 71 MB/s (latest noisy-host run; observed plain range ~0.73–1.05 GB/s). This is in-memory engine throughput, not end-to-end rendering. Rows marked ³ use 10 MB verified end-to-end streaming with `\033[c` drain synchronization. * Idle CPU / wakeups were verified in pass 3 as 0 ticks and 0 context switches; pass 4 did not re-measure them (event loop unchanged).
+¹ Goosy 2.0 startup is Popen-to-first-Wayland-request probe median 0.86 ms (min 0.77 ms); an earlier strace exec-to-sendmsg pass measured 2.93 ms. Rows marked ² use the historical median of 5 cold runs spawning `true`, so the startup numbers use different methods.
+³ Goosy 2.0 throughput is the 5 MB in-repo engine benchmark: plain 945 MB/s, ANSI-heavy SGR 389 MB/s, realistic TUI 430 MB/s, Unicode 71 MB/s (latest noisy-host run; observed plain range ~0.73–1.05 GB/s). This is in-memory engine throughput, not end-to-end rendering. Rows marked ² use 10 MB verified end-to-end streaming with `\033[c` drain synchronization. * Idle CPU / wakeups were verified in pass 3 as 0 ticks and 0 context switches; pass 4 did not re-measure them (event loop unchanged).
 * Kitty and Konsole binary sizes are launcher stubs; their runtime libraries are much larger.
 
-Optimization pass 4 results: binary 403,576 B (394 KiB; ≤200 KiB target not met), idle RSS ~3.0 MB and idle PSS ~0.98 MB (targets met), Popen-to-first-request startup median 0.86 ms, plain 945 MB/s (target ≥1 GB/s not consistently met), SGR 389 MB/s, TUI 430 MB/s, Unicode 71 MB/s, scroll ~5M lines/s under noisy host load. Only libc is mapped at idle; default ASCII text uses embedded JetBrains Mono glyph tables and does not load FreeType, HarfBuzz or fontconfig. Full before/after tables, methods and bottlenecks are in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
+Optimization pass 4 results: binary 403,576 B (394 KB; ≤200 KB target not met), idle RSS ~3.0 MB and idle PSS ~0.98 MB (targets met), Popen-to-first-request startup median 0.86 ms, plain 945 MB/s (target ≥1 GB/s not consistently met), SGR 389 MB/s, TUI 430 MB/s, Unicode 71 MB/s, scroll ~5M lines/s under noisy host load. Only libc is mapped at idle; default ASCII text uses embedded JetBrains Mono glyph tables and does not load FreeType, HarfBuzz or fontconfig. Full before/after tables, methods and bottlenecks are in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
 
 ### Microbenchmarks
 
@@ -152,7 +152,7 @@ Optimization pass 4 results: binary 403,576 B (394 KiB; ≤200 KiB target not me
 
 ### 4. Zero-Idle-CPU Event Pipeline
 - Blocks on `epoll_wait(-1)` with `signalfd` for SIGCHLD when idle; zero scheduler wakeups and zero CPU ticks.
-- 64 KiB initial PTY write ring with dynamic growth and `EPOLLOUT` backpressure.
+- 64 KB initial PTY write ring with dynamic growth and `EPOLLOUT` backpressure.
 
 ### 5. Known 2.0 Scope
 - The rendering backend is **Pixman software via direct FFI**. The previous C Vulkan/OpenGL ES backends were removed together with `native/`; `--renderer=vulkan` and `--renderer=opengl` currently select the pure Goose software backend. Hardware GPU rendering is not yet reimplemented in Goose. See [docs/PURE_GOOSE_REWRITE.md](docs/PURE_GOOSE_REWRITE.md).
